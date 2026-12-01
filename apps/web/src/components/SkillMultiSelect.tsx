@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { batchLoader } from "@/lib/batch";
 import type { Skill } from "@/lib/types";
 
 export type LinkedSkill = {
@@ -32,6 +33,8 @@ export type SkillMultiSelectProps = {
   emptyLabel?: string;
 };
 
+const BATCHABLE = /^\/api\/v1\/history\/(work|courses|projects)\/(\d+)\/skills$/;
+
 export function SkillMultiSelect({
   endpoint,
   linked: linkedProp,
@@ -48,10 +51,17 @@ export function SkillMultiSelect({
   const [busy, setBusy] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
-  // Fetch current linked skills when endpoint is provided.
+  // Fetch current linked skills when endpoint is provided. Work / course /
+  // project rows go through one batched request per list (see lib/batch).
   const refreshLinked = useCallback(async () => {
     if (!endpoint) return;
-    const ls = await api.get<LinkedSkill[]>(endpoint);
+    const m = BATCHABLE.exec(endpoint);
+    const ls = m
+      ? await batchLoader<LinkedSkill[]>(
+          `/api/v1/history/skill-links/batch?kind=${m[1]}&ids=`,
+          [],
+        )(Number(m[2]))
+      : await api.get<LinkedSkill[]>(endpoint);
     setLinked(ls);
     onChange?.(ls);
   }, [endpoint, onChange]);
@@ -69,8 +79,10 @@ export function SkillMultiSelect({
     if (!open) return;
     let cancelled = false;
     const q = query.trim();
+    // Catalog is cached (and shared by every picker on the page) — typing
+    // only re-filters it; it used to refetch the whole catalog per keystroke.
     api
-      .get<Skill[]>("/api/v1/history/skills")
+      .cached<Skill[]>("/api/v1/history/skills", 60_000)
       .then((all) => {
         if (cancelled) return;
         const linkedIds = new Set(linked.map((l) => l.skill_id));

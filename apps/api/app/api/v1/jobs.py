@@ -518,24 +518,12 @@ async def _compute_job_summaries(
         found.pop(j.id, None)
         return list(found.values())[:10]
 
-    # Memoize the per-skill match result across all jobs. The same skill
-    # strings ("python", "aws", …) recur on hundreds of postings, so without
-    # this we re-ran the O(user_skill_terms) substring scan for each
-    # occurrence — millions of comparisons on a few thousand jobs. With the
-    # cache, each DISTINCT normalized skill is scanned once.
-    _user_terms_list = tuple(user_skill_terms)
-    _skill_match_cache: dict[str, bool] = {}
+    # Indexed + memoized across all jobs: the same skill strings recur on
+    # hundreds of postings, and a large catalog made the old per-term
+    # substring loop millions of comparisons (see SkillTermIndex).
+    from app.scoring.skill_index import SkillTermIndex
 
-    def _skill_is_matched(n: str) -> bool:
-        cached = _skill_match_cache.get(n)
-        if cached is not None:
-            return cached
-        if n in user_skill_terms:
-            _skill_match_cache[n] = True
-            return True
-        matched = any(n in t or t in n for t in _user_terms_list)
-        _skill_match_cache[n] = matched
-        return matched
+    _skill_is_matched = SkillTermIndex(user_skill_terms).matches
 
     out: list[TrackedJobSummary] = []
     for j in jobs:

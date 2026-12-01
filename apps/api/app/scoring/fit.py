@@ -37,6 +37,7 @@ from app.models.history import Skill
 from app.models.jobs import Organization, TrackedJob
 from app.models.preferences import JobCriterion, JobPreferences
 from app.models.user import User
+from app.scoring.skill_index import SkillTermIndex
 
 
 # ---------------------------------------------------------------------------
@@ -593,14 +594,12 @@ def _score_skills(
             detail="Your skills catalog is empty — add skills to enable matching.",
         )
 
+    # Exact or bidirectional substring ("AWS" vs "AWS (ECS)") — indexed,
+    # so a large catalog doesn't mean a loop over every term per skill.
+    index = SkillTermIndex(user_skill_terms)
+
     def _matched(term: str) -> bool:
-        n = _norm(term)
-        if not n:
-            return False
-        if n in user_skill_terms:
-            return True
-        # Bidirectional substring fallback for "AWS" vs "AWS (ECS)".
-        return any(n in t or t in n for t in user_skill_terms)
+        return index.matches(_norm(term))
 
     req_total = len(required)
     req_matched = sum(1 for s in required if _matched(s))

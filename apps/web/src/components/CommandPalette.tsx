@@ -74,7 +74,7 @@ export function CommandPalette() {
       api
         .get<GeneratedDocument[]>("/api/v1/documents")
         .catch(() => [] as GeneratedDocument[]),
-      api.get<Skill[]>("/api/v1/history/skills").catch(() => [] as Skill[]),
+      api.cached<Skill[]>("/api/v1/history/skills", 60_000).catch(() => [] as Skill[]),
     ]).then(([j, o, d, s]) => {
       setJobs(j);
       setOrgs(o);

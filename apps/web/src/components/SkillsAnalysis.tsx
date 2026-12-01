@@ -28,7 +28,7 @@ export function SkillsAnalysis({ required, niceToHave, onSkillAdded }: Props) {
 
   const refresh = useCallback(async () => {
     try {
-      setCatalog(await api.get<Skill[]>("/api/v1/history/skills"));
+      setCatalog(await api.cached<Skill[]>("/api/v1/history/skills", 60_000));
     } catch {
       /* best-effort */
     }

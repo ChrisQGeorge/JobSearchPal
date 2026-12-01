@@ -138,7 +138,7 @@ export function SkillsPanel() {
     // auxiliary audit endpoints (missing-from-jobs and stacks both
     // scan every TrackedJob, so they're the slow part of this tab).
     try {
-      const skillData = await api.get<Skill[]>("/api/v1/history/skills");
+      const skillData = await api.fresh<Skill[]>("/api/v1/history/skills");
       setItems(skillData);
       setErr(null);
     } catch (e) {
@@ -152,12 +152,14 @@ export function SkillsPanel() {
     const missingUrl = auditAppliedOnly
       ? "/api/v1/history/skills/missing-from-jobs?status_in=applied,interested,phone_screen,take_home,onsite,final_round,offer"
       : "/api/v1/history/skills/missing-from-jobs";
+    // Both audits scan every tracked job — cached briefly so tab switches
+    // don't rerun them (any edit here clears the cache).
     api
-      .get<MissingSkill[]>(missingUrl)
+      .cached<MissingSkill[]>(missingUrl, 60_000)
       .then(setMissing)
       .catch(() => setMissing([]));
     api
-      .get<SkillStack[]>("/api/v1/history/skills/stacks?min_count=2&limit=12")
+      .cached<SkillStack[]>("/api/v1/history/skills/stacks?min_count=2&limit=12", 60_000)
       .then(setStacks)
       .catch(() => setStacks([]));
   }
@@ -1214,6 +1216,8 @@ function CollapseHeader({
   );
 }
 
+const UNATTACHED_PREVIEW = 150;
+
 // Catalog skills with zero attachments. Renders a compact row per skill
 // with an inline "edit" button so the user can quickly attach it to a
 // Work/Course or delete it outright.
@@ -1225,7 +1229,10 @@ function UnattachedSection({
   onEdit: (id: number) => void;
 }) {
   const [open, setOpen] = useState<boolean>(skills.length > 0);
+  // A big catalog can have thousands of these — render a page of chips.
+  const [showAll, setShowAll] = useState(false);
   if (skills.length === 0) return null;
+  const shown = showAll ? skills : skills.slice(0, UNATTACHED_PREVIEW);
   return (
     <div className="jsp-card p-4">
       <CollapseHeader
@@ -1238,7 +1245,7 @@ function UnattachedSection({
       />
       {open ? (
         <ul className="mt-3 flex flex-wrap gap-1.5">
-          {skills.map((s) => (
+          {shown.map((s) => (
             <li
               key={s.id}
               className="inline-flex items-center gap-1 bg-corp-accent2/15 border border-corp-accent2/40 text-corp-accent2 rounded px-2 py-0.5 text-xs"
@@ -1254,6 +1261,17 @@ function UnattachedSection({
               </button>
             </li>
           ))}
+          {skills.length > shown.length ? (
+            <li>
+              <button
+                type="button"
+                className="text-xs text-corp-muted hover:text-corp-accent underline"
+                onClick={() => setShowAll(true)}
+              >
+                Show all {skills.length}
+              </button>
+            </li>
+          ) : null}
         </ul>
       ) : null}
     </div>

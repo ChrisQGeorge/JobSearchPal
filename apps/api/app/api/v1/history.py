@@ -268,7 +268,9 @@ async def list_skills(
     rows = await _list_for_user(db, Skill, user.id)
     if not rows:
         return []
-    ids = [r.id for r in rows]
+    # A subquery, not a literal list: with thousands of skills, seven
+    # queries each carrying every id as an IN (...) list was the slow part.
+    ids = select(Skill.id).where(Skill.user_id == user.id, Skill.deleted_at.is_(None))
 
     # Count attachments from all four sources.
     from app.models.history import (
@@ -430,12 +432,12 @@ async def skills_missing_from_jobs(
     # Build the set of known catalog identifiers (lowercased).
     skills = (
         await db.execute(
-            select(Skill).where(
+            select(Skill.name, Skill.aliases).where(
                 Skill.user_id == user.id,
                 Skill.deleted_at.is_(None),
             )
         )
-    ).scalars().all()
+    ).all()
     known: set[str] = set()
     for s in skills:
         known.add(s.name.lower().strip())
@@ -566,7 +568,7 @@ async def skill_stacks(
             tj_stmt = tj_stmt.where(_TJ.status.in_(wanted))
     rows = (await db.execute(tj_stmt)).all()
 
-    pair_counts: dict[tuple[str, str], list[int]] = {}
+    pair_counts: dict[tuple[str, str], list] = {}  # [count, first 10 job ids]
     for job_id, req_list, nice_list in rows:
         skills_in_job: set[str] = set()
         for raw in (req_list or []) + (nice_list or []):
@@ -579,18 +581,23 @@ async def skill_stacks(
         # pair always hashes to the same tuple regardless of iteration.
         sorted_skills = sorted(skills_in_job)
         for a, b in combinations(sorted_skills, 2):
-            key = (a, b)
-            pair_counts.setdefault(key, []).append(job_id)
+            entry = pair_counts.get((a, b))
+            if entry is None:
+                pair_counts[(a, b)] = [1, [job_id]]
+            else:
+                entry[0] += 1
+                if len(entry[1]) < 10:
+                    entry[1].append(job_id)
 
     out: list[SkillStackOut] = []
-    for (a, b), job_ids in pair_counts.items():
-        if len(job_ids) < min_count:
+    for (a, b), (count, job_ids) in pair_counts.items():
+        if count < min_count:
             continue
         out.append(
             SkillStackOut(
                 skills=[a, b],
-                job_count=len(job_ids),
-                job_ids=job_ids[:10],
+                job_count=count,
+                job_ids=job_ids,
             )
         )
     out.sort(key=lambda s: (-s.job_count, s.skills))
@@ -2278,7 +2285,7 @@ async def _label_for(
             ).scalar_one_or_none()
             if org:
                 suffix = (
-                    f" · {ed.degree} {ed.field_of_study or ''}".strip()
+                    f" · {ed.degree} {ed.field_of_study or ''}".rstrip()
                     if ed.degree
                     else ""
                 )
@@ -2289,6 +2296,181 @@ async def _label_for(
         await db.execute(select(getattr(model, attr)).where(model.id == entity_id))
     ).first()
     return row[0] if row else None
+
+
+async def _labels_for_many(
+    db: AsyncSession, pairs: set[tuple[str, int]]
+) -> dict[tuple[str, int], Optional[str]]:
+    """`_label_for` for many entities at once: one query per entity type
+    instead of one (or two) per link."""
+    by_type: dict[str, set[int]] = {}
+    for t, i in pairs:
+        by_type.setdefault(t, set()).add(i)
+    out: dict[tuple[str, int], Optional[str]] = {}
+    for t, id_set in by_type.items():
+        ids = list(id_set)
+        if t == "tracked_job":
+            from app.models.jobs import TrackedJob
+            for i, title in (await db.execute(
+                select(TrackedJob.id, TrackedJob.title).where(TrackedJob.id.in_(ids))
+            )).all():
+                out[(t, i)] = title
+        elif t == "education":
+            # Same label as _label_for: org name (+ degree), else degree.
+            for i, degree, field, org in (await db.execute(
+                select(Education.id, Education.degree, Education.field_of_study, Organization.name)
+                .outerjoin(Organization, Organization.id == Education.organization_id)
+                .where(Education.id.in_(ids))
+            )).all():
+                if org:
+                    suffix = f" · {degree} {field or ''}".rstrip() if degree else ""
+                    out[(t, i)] = f"{org}{suffix}"
+                else:
+                    out[(t, i)] = degree or "Education"
+        elif t in _TYPE_TO_MODEL:
+            model, attr = _TYPE_TO_MODEL[t]
+            for i, label in (await db.execute(
+                select(model.id, getattr(model, attr)).where(model.id.in_(ids))
+            )).all():
+                out[(t, i)] = label
+    return out
+
+
+def _oriented(link: EntityLink, either_type: Optional[str], either_id: Optional[int]) -> tuple[str, int, str, int]:
+    """(from_type, from_id, to_type, to_id) with the queried entity on the
+    `from` side — reverse links are flipped (see list_entity_links)."""
+    if (
+        either_type is not None
+        and either_id is not None
+        and link.to_entity_type == either_type
+        and link.to_entity_id == either_id
+        and (link.from_entity_type != either_type or link.from_entity_id != either_id)
+    ):
+        return link.to_entity_type, link.to_entity_id, link.from_entity_type, link.from_entity_id
+    return link.from_entity_type, link.from_entity_id, link.to_entity_type, link.to_entity_id
+
+
+async def _links_out(
+    db: AsyncSession, items: list[tuple[EntityLink, tuple[str, int, str, int]]]
+) -> list[EntityLinkOut]:
+    labels = await _labels_for_many(db, {(o[2], o[3]) for _, o in items})
+    return [
+        EntityLinkOut(
+            id=link.id,
+            from_entity_type=o[0],
+            from_entity_id=o[1],
+            to_entity_type=o[2],
+            to_entity_id=o[3],
+            relation=link.relation,
+            note=link.note,
+            to_label=labels.get((o[2], o[3])),
+        )
+        for link, o in items
+    ]
+
+
+def _parse_ids(raw: str, limit: int = 1000) -> list[int]:
+    try:
+        ids = [int(x) for x in raw.split(",") if x.strip()]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="ids must be comma-separated integers")
+    return list(dict.fromkeys(ids))[:limit]
+
+
+@router.get("/links-batch", response_model=dict[str, list[EntityLinkOut]])
+async def list_entity_links_batch(
+    either_type: str,
+    ids: str = Query(description="Comma-separated entity ids"),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, list[EntityLinkOut]]:
+    """`/links?either_type=…&either_id=…` for many ids in one request —
+    the History lists render a Related-items strip on every row, which was
+    one request (plus one label query per link) per row."""
+    from sqlalchemy import and_ as _and, or_ as _or
+
+    _assert_linkable_type(either_type)
+    wanted = _parse_ids(ids)
+    result: dict[str, list[EntityLinkOut]] = {str(i): [] for i in wanted}
+    if not wanted:
+        return result
+    links = (
+        await db.execute(
+            select(EntityLink)
+            .where(
+                EntityLink.user_id == user.id,
+                _or(
+                    _and(EntityLink.from_entity_type == either_type, EntityLink.from_entity_id.in_(wanted)),
+                    _and(EntityLink.to_entity_type == either_type, EntityLink.to_entity_id.in_(wanted)),
+                ),
+            )
+            .order_by(EntityLink.id.desc())
+        )
+    ).scalars().all()
+    want = set(wanted)
+    per_id: dict[int, list[tuple[EntityLink, tuple[str, int, str, int]]]] = {}
+    for link in links:
+        for eid in {link.from_entity_id, link.to_entity_id} & want:
+            if (link.from_entity_type == either_type and link.from_entity_id == eid) or (
+                link.to_entity_type == either_type and link.to_entity_id == eid
+            ):
+                per_id.setdefault(eid, []).append((link, _oriented(link, either_type, eid)))
+    flat = [x for v in per_id.values() for x in v]
+    rendered = await _links_out(db, flat)
+    k = 0
+    for eid, v in per_id.items():
+        result[str(eid)] = rendered[k:k + len(v)]
+        k += len(v)
+    return result
+
+
+_SKILL_LINK_TABLES = {
+    "work": (WorkExperience, WorkExperienceSkill, "work_experience_id"),
+    "courses": (Course, CourseSkill, "course_id"),
+    "projects": (Project, ProjectSkill, "project_id"),
+}
+
+
+@router.get("/skill-links/batch", response_model=dict[str, list[LinkedSkill]])
+async def list_skill_links_batch(
+    kind: str,
+    ids: str = Query(description="Comma-separated entity ids"),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, list[LinkedSkill]]:
+    """Linked skills for many work / course / project rows at once (same
+    rows as /{kind}/{id}/skills). Only the caller's own entities."""
+    if kind not in _SKILL_LINK_TABLES:
+        raise HTTPException(status_code=422, detail=f"kind must be one of {sorted(_SKILL_LINK_TABLES)}")
+    model, link_model, fk = _SKILL_LINK_TABLES[kind]
+    wanted = _parse_ids(ids)
+    result: dict[str, list[LinkedSkill]] = {str(i): [] for i in wanted}
+    if not wanted:
+        return result
+    fk_col = getattr(link_model, fk)
+    rows = (
+        await db.execute(
+            select(fk_col, link_model.usage_notes, Skill)
+            .join(Skill, link_model.skill_id == Skill.id)
+            .join(model, model.id == fk_col)
+            .where(
+                fk_col.in_(wanted),
+                model.user_id == user.id,
+                Skill.deleted_at.is_(None),
+            )
+        )
+    ).all()
+    for eid, notes, sk in rows:
+        result[str(eid)].append(
+            LinkedSkill(
+                skill_id=sk.id,
+                name=sk.name,
+                category=sk.category,
+                proficiency=sk.proficiency,
+                usage_notes=notes,
+            )
+        )
+    return result
 
 
 @router.get("/links", response_model=list[EntityLinkOut])
@@ -2338,44 +2520,12 @@ async def list_entity_links(
     stmt = stmt.order_by(EntityLink.id.desc())
     links = list((await db.execute(stmt)).scalars().all())
 
-    # Hydrate `to_label` for the UI. In either-direction mode, also flip
-    # reverse links so the queried entity is always on the `from_*` side.
-    out: list[EntityLinkOut] = []
-    for link in links:
-        if (
-            either_type is not None
-            and either_id is not None
-            and link.to_entity_type == either_type
-            and link.to_entity_id == either_id
-            and (
-                link.from_entity_type != either_type
-                or link.from_entity_id != either_id
-            )
-        ):
-            # Reverse link — flip the sides so the queried entity is "from".
-            from_type, from_id = link.to_entity_type, link.to_entity_id
-            to_type, to_id = link.from_entity_type, link.from_entity_id
-        else:
-            from_type, from_id = link.from_entity_type, link.from_entity_id
-            to_type, to_id = link.to_entity_type, link.to_entity_id
-        label = None
-        try:
-            label = await _label_for(db, to_type, to_id)
-        except Exception:
-            pass
-        out.append(
-            EntityLinkOut(
-                id=link.id,
-                from_entity_type=from_type,
-                from_entity_id=from_id,
-                to_entity_type=to_type,
-                to_entity_id=to_id,
-                relation=link.relation,
-                note=link.note,
-                to_label=label,
-            )
-        )
-    return out
+    # Hydrate `to_label` for the UI (batched: one query per entity type).
+    # In either-direction mode, also flip reverse links so the queried
+    # entity is always on the `from_*` side.
+    if either_type is None or either_id is None:
+        either_type, either_id = None, None
+    return await _links_out(db, [(link, _oriented(link, either_type, either_id)) for link in links])
 
 
 @router.post(

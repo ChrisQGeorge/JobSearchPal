@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { batchLoader } from "@/lib/batch";
 
 export type EntityType =
   | "work"
@@ -112,9 +113,11 @@ export function RelatedItemsPanel({
       // Bidirectional: if X was linked from A to B, BOTH A and B should see
       // the link in their Related Items panel. The backend normalizes the
       // returned rows so the queried entity is always the `from_*` side.
-      const ls = await api.get<EntityLink[]>(
-        `/api/v1/history/links?either_type=${fromType}&either_id=${fromId}`,
-      );
+      // Batched: every row of a list shares one request (see lib/batch).
+      const ls = await batchLoader<EntityLink[]>(
+        `/api/v1/history/links-batch?either_type=${fromType}&ids=`,
+        [],
+      )(fromId);
       setLinks(ls);
     } finally {
       setLoading(false);
