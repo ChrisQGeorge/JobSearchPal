@@ -11,7 +11,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { PageShell } from "@/components/PageShell";
-import { api, ApiError } from "@/lib/api";
+import { api, apiUrl, ApiError } from "@/lib/api";
 
 type Run = {
   id: number;
@@ -38,6 +38,11 @@ type Run = {
 type Step = { id: number; ts: string; kind: string; payload: Record<string, unknown> | null };
 type RunDetail = Run & { steps: Step[] };
 type BrowserStatus = { reachable: boolean; connected?: boolean; error?: string; tabs?: { url: string; title: string }[] };
+type Diagnostics = {
+  ok: boolean;
+  checks: { name: string; ok: boolean; detail: string }[];
+  recent_runs: { id: number; state: string; error: string | null; model: string | null }[];
+};
 type Credential = {
   id: number; domain: string; label: string; username: string | null;
   has_password: boolean; has_totp: boolean; notes: string | null; last_used_at: string | null;
@@ -184,6 +189,19 @@ function BrowserPanel() {
   const [show, setShow] = useState(true);
   const [control, setControl] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [diag, setDiag] = useState<Diagnostics | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  async function checkSetup() {
+    setChecking(true);
+    try {
+      setDiag(await api.get<Diagnostics>("/api/v1/autoapply/diagnostics"));
+    } catch (e) {
+      setMsg(errText(e, "Setup check failed."));
+    } finally {
+      setChecking(false);
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -247,6 +265,9 @@ function BrowserPanel() {
             Take control (mouse + keyboard)
           </label>
         ) : null}
+        <button className="jsp-btn-ghost text-xs" onClick={checkSetup} disabled={checking}>
+          {checking ? "Checking…" : "Check setup"}
+        </button>
         <button className="jsp-btn-ghost text-xs" onClick={reset} title="Close extra tabs (only when no run is live)">
           Reset tabs
         </button>
@@ -255,6 +276,20 @@ function BrowserPanel() {
         </button>
       </div>
       {msg ? <div className="text-xs text-corp-muted">{msg}</div> : null}
+      {diag ? (
+        <div className="text-xs space-y-0.5 border border-corp-border rounded p-2">
+          {diag.checks.map((c) => (
+            <div key={c.name} className="flex gap-2">
+              <span className={c.ok ? "text-green-300" : "text-corp-danger"}>{c.ok ? "✓" : "✗"}</span>
+              <span className="w-64 shrink-0">{c.name}</span>
+              <span className="text-corp-muted break-all">{c.detail}</span>
+            </div>
+          ))}
+          <button className="jsp-btn-ghost text-[11px] mt-1" onClick={() => setDiag(null)}>
+            Close
+          </button>
+        </div>
+      ) : null}
       {show ? (
         <div className="relative w-full bg-black rounded overflow-hidden" style={{ aspectRatio: "16 / 10" }}>
           <iframe key={String(control)} src={src} title="Auto-apply browser" className="absolute inset-0 w-full h-full border-0" />
@@ -377,6 +412,13 @@ function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }
             {run.job_title ?? `Job #${run.job_id}`}
           </Link>
           <span className="flex-1" />
+          <a
+            className="jsp-btn-ghost text-xs"
+            href={apiUrl(`/api/v1/autoapply/runs/${runId}/log`)}
+            title="Full diagnostic log for this run (tool calls, results, errors) — send it when something goes wrong"
+          >
+            Download log
+          </a>
           {live ? (
             <button className="jsp-btn-ghost text-xs text-corp-danger border-corp-danger/40" disabled={busy} onClick={() => act("cancel")}>
               Cancel run

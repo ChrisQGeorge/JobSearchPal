@@ -56,6 +56,7 @@ import httpx
 from sqlalchemy import or_, select, update
 
 from app.models.autoapply import ApplyRun, ApplyRunStep, QuestionAnswer, SiteCredential, SiteSkill
+from app.skills import autoapply_log as alog
 from app.models.jobs import ApplicationEvent, Organization, TrackedJob
 
 log = logging.getLogger(__name__)
@@ -194,22 +195,33 @@ class BrowserError(RuntimeError):
 
 
 async def browser_call(method: str, path: str, body: Optional[dict] = None, timeout: float = 20) -> dict:
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.request(
-                method, f"{VAULT_URL}{path}", json=body, headers={"x-browser-key": BROWSER_KEY}
+    # Logged per run (never the typed text — only which domain it was for).
+    safe = {k: v for k, v in (body or {}).items() if k != "text"}
+    with alog.timer() as t:
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.request(
+                    method, f"{VAULT_URL}{path}", json=body, headers={"x-browser-key": BROWSER_KEY}
+                )
+        except httpx.HTTPError as exc:
+            msg = (
+                f"The auto-apply browser isn't reachable at {VAULT_URL} ({type(exc).__name__}: {exc}). "
+                "Is the `browser` container running? (docker compose up -d browser)"
             )
-    except httpx.HTTPError as exc:
-        raise BrowserError(
-            f"The auto-apply browser isn't reachable at {VAULT_URL} ({type(exc).__name__}). "
-            "Is the `browser` container running? (docker compose up -d browser)"
-        ) from exc
+            alog.event(None, "browser_error", method=method, path=path, body=safe, error=msg)
+            raise BrowserError(msg) from exc
     try:
         data = resp.json()
     except ValueError:
         data = {"error": resp.text[:300]}
     if resp.status_code >= 400:
-        raise BrowserError(str(data.get("error") or f"HTTP {resp.status_code}"))
+        err = str(data.get("error") or f"HTTP {resp.status_code}")
+        alog.event(None, "browser_error", method=method, path=path, body=safe, status=resp.status_code, ms=t.ms, error=err)
+        raise BrowserError(err)
+    summary = {k: (len(v) if isinstance(v, list) else v) for k, v in data.items() if k != "tabs"}
+    if "tabs" in data:
+        summary["tabs"] = [x.get("url") for x in data.get("tabs") or []]
+    alog.event(None, "browser_call", method=method, path=path, body=safe, status=resp.status_code, ms=t.ms, reply=summary)
     return data
 
 
@@ -526,11 +538,15 @@ async def build_prompt(db, run: ApplyRun, job: TrackedJob, materials: dict) -> s
 def _emit(run_id: int, label: str, ev: dict) -> None:
     from app.skills.queue_bus import publish
 
+    ev = alog.scrub(run_id, ev)
     publish({**ev, "source": SOURCE, "item_id": f"apply:{run_id}", "label": label,
              "t": now_utc().isoformat(timespec="seconds")})
 
 
 async def add_step(run_id: int, kind: str, payload: dict) -> None:
+    # Steps are shown on the page: never let a typed secret through (a page
+    # snapshot / tool error can echo a field's value back).
+    payload = alog.scrub(run_id, payload)
     async with _session_factory()() as db:
         db.add(ApplyRunStep(run_id=run_id, kind=kind, payload=payload))
         await db.commit()
@@ -611,10 +627,11 @@ async def wait_for_user(
         run.result = res
         await db.commit()
     start_url = None
+    alog.event(run_id, "wait_for_user", ask_kind=kind, in_browser=bool(in_browser), question=question)
     try:
         start_url = (await browser_call("POST", "/record/start")).get("url")
     except BrowserError as exc:
-        log.warning("auto-apply %d: couldn't start recording: %s", run_id, exc)
+        alog.event(run_id, "error", where="record/start", error=str(exc))
     await add_step(run_id, "ask_user", {"question": question, "kind": kind, "in_browser": bool(in_browser)})
     _emit(run_id, label, {"kind": "text", "text": f"Waiting for you: {question[:300]}"})
 
@@ -633,11 +650,14 @@ async def wait_for_user(
             answer = None if cancelled else run.user_answer
         if cancelled:
             await stop_recording()
+            alog.event(run_id, "wait_cancelled", ask_kind=kind)
             return "The user cancelled this run. Stop immediately — make no more browser actions."
         if answer is None:
             continue
         events = await stop_recording()
         actions = summarize_actions(events)
+        alog.event(run_id, "user_answered", ask_kind=kind, answer=answer, recorded_events=len(events),
+                   actions=actions, raw_events=events[:100])
         intervention = None
         if kind == "question" and (actions or in_browser):
             intervention = {
@@ -677,6 +697,7 @@ async def wait_for_user(
             )
         return reply
     await stop_recording()
+    alog.event(run_id, "error", where="wait_for_user", error=f"No answer after {ASK_TIMEOUT_SECONDS}s")
     async with _session_factory()() as db:
         run = await db.get(ApplyRun, run_id)
         if run is not None and run.state == "awaiting_user":
@@ -733,9 +754,10 @@ async def write_skill_from_intervention(user_id: int, intervention: dict) -> Opt
     try:
         out = await run_claude_prompt(prompt, action="auto_apply", timeout_seconds=180, output_format="json")
     except Exception as exc:
-        log.warning("auto-apply: writing the skill for %s failed: %s", domain, exc)
+        alog.event(None, "error", where="write_skill_from_intervention", domain=domain, error=f"{type(exc).__name__}: {exc}")
         return None
     content = (out.result or "").strip()
+    alog.event(None, "skill_written", domain=domain, by="server", chars=len(content), content=content)
     if not content:
         return None
     async with _session_factory()() as db:
@@ -753,6 +775,7 @@ async def write_skill_from_intervention(user_id: int, intervention: dict) -> Opt
 # ---- Finishing --------------------------------------------------------------------
 
 async def finish_run(run_id: int, status: str, summary: str, confirmation: Optional[str]) -> str:
+    alog.event(run_id, "finish_called", status=status, summary=summary, confirmation=confirmation)
     async with _session_factory()() as db:
         run = await db.get(ApplyRun, run_id)
         if run is None:
@@ -809,6 +832,7 @@ async def execute(run_id: int) -> None:
 
     Session = _session_factory()
     token = secrets.token_urlsafe(32)
+    alog.RUN_ID.set(run_id)
     async with Session() as db:
         run = await db.get(ApplyRun, run_id)
         if run is None or run.state != "queued":
@@ -831,12 +855,21 @@ async def execute(run_id: int) -> None:
             await db.commit()
         except Exception as exc:
             log.exception("auto-apply %d: preparing the run failed", run_id)
+            alog.event(run_id, "error", where="prepare", error=f"{type(exc).__name__}: {exc}")
             run.state, run.finished_at = "failed", now_utc()
             run.error_message = f"Preparing the run failed: {type(exc).__name__}: {exc}"[:4000]
             run.agent_token_hash = None
             await db.commit()
             return
 
+    alog.event(
+        run_id, "run_start",
+        job_id=run.tracked_job_id, job=label, model=run.model or "(CLI default)", apply_url=run.apply_url,
+        auto_submit=bool(run.auto_submit), instructions=run.instructions, files=files,
+        materials_sections={k: (len(v) if isinstance(v, (list, dict)) else bool(v)) for k, v in materials.items()},
+        prompt_chars=len(prompt), mcp_browser=MCP_BROWSER_URL, mcp_jsp=AGENT_MCP_URL,
+    )
+    alog.event(run_id, "prompt", text=prompt[:60_000])
     _emit(run_id, label, {"kind": "start"})
     try:
         await browser_call("POST", "/reset")
@@ -856,6 +889,7 @@ async def execute(run_id: int) -> None:
 
     cost = None
     last_error = None
+    tool_names: dict[str, str] = {}
     try:
         async for ev in stream_claude_prompt(
             prompt,
@@ -867,31 +901,67 @@ async def execute(run_id: int) -> None:
             cwd=str(work_dir),
         ):
             if run_id in _CANCELLED:
+                alog.event(run_id, "cancelled", where="stream")
                 break
             t = ev.get("type")
-            if t == "assistant":
+            if t == "system" and ev.get("subtype") == "init":
+                servers = ev.get("mcp_servers") or []
+                alog.event(run_id, "mcp_servers", servers=servers, model=ev.get("model"),
+                           tools=[x for x in (ev.get("tools") or []) if str(x).startswith("mcp__")])
+                bad = [s_ for s_ in servers if isinstance(s_, dict) and s_.get("status") not in ("connected", None)]
+                if bad:
+                    msg = "MCP server(s) didn't connect: " + ", ".join(f"{b.get('name')} ({b.get('status')})" for b in bad)
+                    await add_step(run_id, "error", {"text": msg})
+                    _emit(run_id, label, {"kind": "error", "text": msg})
+            elif t == "user":
+                # Tool results — what the browser / jsp tools actually returned.
+                for block in (ev.get("message") or {}).get("content") or []:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    content = block.get("content")
+                    if isinstance(content, list):
+                        text = "\n".join(
+                            c.get("text", "") if c.get("type") == "text" else f"[{c.get('type')}]"
+                            for c in content if isinstance(c, dict)
+                        )
+                    else:
+                        text = str(content or "")
+                    name = tool_names.get(block.get("tool_use_id") or "", "?")
+                    is_err = bool(block.get("is_error"))
+                    alog.event(run_id, "tool_error" if is_err else "tool_result", tool=name, text=text)
+                    if is_err:
+                        await add_step(run_id, "error", {"text": f"{name}: {text[:500]}"})
+            elif t == "assistant":
                 for block in (ev.get("message") or {}).get("content") or []:
                     bt = (block or {}).get("type")
                     if bt == "text" and (block.get("text") or "").strip():
                         txt = block["text"]
+                        alog.event(run_id, "assistant_text", text=txt)
                         await add_step(run_id, "note", {"text": txt[:4000]})
                         _emit(run_id, label, {"kind": "text", "text": txt})
                     elif bt == "tool_use":
                         name = block.get("name") or ""
                         inp = _compact(block.get("input") or {})
+                        tool_names[block.get("id") or ""] = name
+                        alog.event(run_id, "tool_use", tool=name, input=block.get("input") or {})
                         await add_step(run_id, "tool", {"tool": name, "input": inp})
                         _emit(run_id, label, {"kind": "tool_use", "tool": name, "input": inp})
             elif t == "result":
                 cost = ev.get("total_cost_usd") or ev.get("cost_usd")
+                alog.event(run_id, "result", subtype=ev.get("subtype"), is_error=ev.get("is_error"),
+                           cost_usd=cost, num_turns=ev.get("num_turns"), duration_ms=ev.get("duration_ms"),
+                           text=str(ev.get("result") or ""))
                 _emit(run_id, label, {"kind": "result", "cost_usd": cost,
                                       "duration_ms": ev.get("duration_ms"), "num_turns": ev.get("num_turns")})
             elif t == "error":
                 last_error = str(ev.get("message") or "error")[:2000]
+                alog.event(run_id, "cli_error", error=str(ev.get("message") or ""))
                 await add_step(run_id, "error", {"text": last_error})
                 _emit(run_id, label, {"kind": "error", "text": last_error})
     except Exception as exc:  # pragma: no cover — keep the loop alive
         last_error = f"{type(exc).__name__}: {exc}"[:2000]
         log.exception("auto-apply %d crashed", run_id)
+        alog.event(run_id, "error", where="stream", error=last_error)
     finally:
         cfg_path.unlink(missing_ok=True)
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -916,9 +986,13 @@ async def execute(run_id: int) -> None:
             await db.commit()
             res = dict(run.result or {})
             user_id = run.user_id
+            alog.event(run_id, "run_end", state=run.state, error=run.error_message, cost_usd=cost,
+                       interventions=len(res.get("interventions") or []), skills_saved=res.get("skills_saved"),
+                       confirmation=res.get("confirmation"))
         else:
             res, user_id = {}, None
     _CANCELLED.discard(run_id)
+    alog.forget(run_id)
 
     # Skills come only from interventions: any site the user had to help on
     # that the agent didn't write a skill for gets one written here.
@@ -935,6 +1009,7 @@ async def execute(run_id: int) -> None:
                 "user_note": "\n---\n".join(i.get("user_note") or "" for i in ivs),
                 "actions": [a for i in ivs for a in (i.get("actions") or [])][:120],
             }
+            alog.RUN_ID.set(run_id)
             if await write_skill_from_intervention(user_id, merged):
                 await add_step(run_id, "progress", {"text": f"Wrote the site skill for {domain} from your intervention."})
 

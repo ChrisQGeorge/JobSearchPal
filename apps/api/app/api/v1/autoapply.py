@@ -20,6 +20,7 @@ Agent endpoint
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -38,6 +39,7 @@ from app.models.autoapply import ApplyRun, ApplyRunStep, QuestionAnswer, SiteCre
 from app.models.jobs import Organization, TrackedJob
 from app.models.user import User
 from app.skills import autoapply as aa
+from app.skills import autoapply_log as alog
 
 router = APIRouter(prefix="/autoapply", tags=["autoapply"])
 
@@ -225,6 +227,90 @@ async def cancel_run(run_id: int, db: AsyncSession = Depends(get_db), user: User
     if was_live:
         aa.cancel(run_id)
     return _run_out(r)
+
+
+@router.get("/runs/{run_id:int}/log")
+async def run_log(run_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
+    """The run's full diagnostic log (JSON lines) — send this when a run
+    misbehaves. Stored secrets are scrubbed."""
+    await _owned_run(db, user.id, run_id)
+    text = alog.read(run_id)
+    if text is None:
+        raise HTTPException(status_code=404, detail="No log for this run (it may predate logging).")
+    return Response(
+        content=text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="auto-apply-run-{run_id}.jsonl"'},
+    )
+
+
+@router.get("/diagnostics")
+async def diagnostics(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    """One-click setup check: every piece a run depends on, with the error
+    text when something is off."""
+    import httpx
+
+    from app.skills.model_settings import get_model_for
+    from app.skills.runner import claude_is_available
+
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+
+    signup = await aa.signup_identity(db, user.id)
+    n_creds = len(await aa.credentials_for(db, user.id, None))
+    n_skills = len((await db.execute(select(SiteSkill.id).where(SiteSkill.user_id == user.id))).all())
+    recent = (
+        await db.execute(
+            select(ApplyRun).where(ApplyRun.user_id == user.id).order_by(ApplyRun.id.desc()).limit(5)
+        )
+    ).scalars().all()
+    await db.commit()  # no DB connection held across the probes below
+
+    try:
+        h = await aa.browser_call("GET", "/health", timeout=8)
+        add("Browser container (vault helper)", bool(h.get("connected")),
+            f"Chrome connected, {len(h.get('tabs') or [])} tab(s)" if h.get("connected") else f"Reachable, but Chrome isn't: {h.get('error')}")
+    except aa.BrowserError as exc:
+        add("Browser container (vault helper)", False, str(exc))
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(
+                aa.MCP_BROWSER_URL,
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                      "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                 "clientInfo": {"name": "jsp-diagnostics", "version": "1"}}},
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+        add("Playwright MCP (the agent's browser tools)", r.status_code < 400,
+            f"HTTP {r.status_code} from {aa.MCP_BROWSER_URL}" + ("" if r.status_code < 400 else f": {r.text[:300]}"))
+    except httpx.HTTPError as exc:
+        add("Playwright MCP (the agent's browser tools)", False, f"{type(exc).__name__}: {exc} ({aa.MCP_BROWSER_URL})")
+    cli_ok = await claude_is_available()
+    add("Claude Code CLI", cli_ok, "available" if cli_ok else "not found / not runnable in the api container")
+    add("Model for auto-apply", True, get_model_for("auto_apply") or "(CLI default — set one on Settings → Models)")
+    try:
+        aa.APPLY_FILES.mkdir(parents=True, exist_ok=True)
+        probe = aa.APPLY_FILES / ".write-test"
+        probe.write_text("ok")
+        probe.unlink()
+        add("Shared upload folder", True, f"{aa.APPLY_FILES} writable")
+    except OSError as exc:
+        add("Shared upload folder", False, f"{aa.APPLY_FILES}: {exc}")
+    try:
+        alog.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        add("Run logs folder", True, str(alog.LOG_DIR))
+    except OSError as exc:
+        add("Run logs folder", False, f"{alog.LOG_DIR}: {exc}")
+    add("Standard sign-up account", bool(signup and signup.username and signup.encrypted_password),
+        f"{signup.username}" if signup and signup.username else "not set — the agent will ask you to create accounts")
+    add("Site logins / skills", True, f"{n_creds} login(s), {n_skills} skill(s)")
+    return {
+        "ok": all(c["ok"] for c in checks if c["name"] != "Standard sign-up account"),
+        "checks": checks,
+        "recent_runs": [{"id": r.id, "state": r.state, "error": r.error_message, "model": r.model} for r in recent],
+    }
 
 
 # ---- Browser -----------------------------------------------------------------------
@@ -612,6 +698,7 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
                 return "field must be username, password or totp_code", True
             if not value:
                 return f"That credential has no {field} stored — ask the user.", True
+            alog.add_secret(run_id, value)  # scrubbed from the run log if it ever echoes back
             domain = c.domain
             c.last_used_at = _now()
             await db.commit()
@@ -708,10 +795,15 @@ async def _agent_dispatch(msg: dict, run_id: int, user_id: int) -> Optional[dict
         args = params.get("arguments") or {}
         if name not in _TOOL_NAMES or not isinstance(args, dict):
             return _rpc_error(req_id, -32602, f"Unknown tool: {name}")
-        try:
-            out, is_err = await _agent_tool(run_id, user_id, name, args)
-        except Exception as exc:  # surface, don't crash the agent's session
-            return _rpc_result(req_id, _tool_text(f"{type(exc).__name__}: {exc}", is_error=True))
+        alog.RUN_ID.set(run_id)
+        with alog.timer() as t:
+            try:
+                out, is_err = await _agent_tool(run_id, user_id, name, args)
+            except Exception as exc:  # surface, don't crash the agent's session
+                out, is_err = f"{type(exc).__name__}: {exc}", True
+                alog.event(run_id, "error", where=f"agent tool {name}", error=out)
+        alog.event(run_id, "tool_error" if is_err else "agent_tool", tool=name, args=args, ms=t.ms,
+                   result=out if isinstance(out, str) else json.dumps(out, default=str))
         return _rpc_result(req_id, _tool_text(out, is_error=is_err))
     return _rpc_error(req_id, -32601, f"Method not found: {method}")
 

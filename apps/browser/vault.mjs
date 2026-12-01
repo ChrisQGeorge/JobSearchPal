@@ -168,6 +168,12 @@ async function readJson(req) {
 }
 
 const server = http.createServer(async (req, res) => {
+  // One line per request in `docker logs jsp-browser` — never the body
+  // (it can carry a secret being typed).
+  const t0 = Date.now();
+  res.on("finish", () =>
+    console.log(`${new Date().toISOString()} ${req.method} ${req.url} → ${res.statusCode} (${Date.now() - t0} ms)`),
+  );
   if (KEY && req.headers["x-browser-key"] !== KEY) return send(res, 401, { error: "unauthorized" });
   try {
     if (req.method === "GET" && req.url === "/health") {
@@ -193,6 +199,7 @@ const server = http.createServer(async (req, res) => {
       const url = hit.frame.url();
       const host = hostOf(url);
       if (!onDomain(host, domain)) {
+        console.log(`type refused: focused field on ${host}, credential for ${domain}`);
         // Never type a secret into a page that isn't the credential's site.
         return send(res, 409, {
           error: `The focused field is on ${host || "an unknown page"}, not ${domain} — refusing to type this credential there.`,
