@@ -525,6 +525,7 @@ function LoginsPanel() {
 
   return (
     <div className="space-y-3">
+      <SignupCard onSaved={load} />
       <section className="jsp-card p-4 space-y-3">
         <h3 className="text-sm uppercase tracking-wider text-corp-muted">{editing ? "Edit login" : "Add a login"}</h3>
         <p className="text-xs text-corp-muted">
@@ -600,6 +601,77 @@ function LoginsPanel() {
         ))}
       </section>
     </div>
+  );
+}
+
+// The email + password the agent uses to create accounts on sites with no
+// stored login (a company's own Workday site wants a new one every time).
+function SignupCard({ onSaved }: { onSaved: () => void }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [hasPassword, setHasPassword] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .get<{ email: string | null; has_password: boolean }>("/api/v1/autoapply/signup")
+      .then((s) => {
+        setEmail(s.email ?? "");
+        setHasPassword(s.has_password);
+      })
+      .catch(() => {});
+  }, []);
+
+  async function save() {
+    setMsg(null);
+    try {
+      const s = await api.put<{ email: string; has_password: boolean }>("/api/v1/autoapply/signup", {
+        email,
+        password: password || null,
+      });
+      setHasPassword(s.has_password);
+      setPassword("");
+      setMsg("Saved.");
+      onSaved();
+    } catch (e) {
+      setMsg(errText(e, "Save failed."));
+    }
+  }
+
+  return (
+    <section className="jsp-card p-4 space-y-3 border-l-4 border-l-corp-accent">
+      <h3 className="text-sm uppercase tracking-wider text-corp-muted">Standard sign-up account</h3>
+      <p className="text-xs text-corp-muted">
+        When a site needs an account and there&apos;s no login stored for it — e.g. a company&apos;s own Workday career
+        site, which asks you to register every time — the agent creates one with this email and password, then
+        saves it as a login for that exact site so the next visit signs in. Use a strong password that meets
+        typical rules (upper/lower case, a number, a symbol). Email verification still needs you.
+      </p>
+      <div className="grid gap-2 md:grid-cols-[1fr_1fr_auto] items-end">
+        <label className="text-xs text-corp-muted">
+          Email for new accounts
+          <input className="jsp-input text-sm mt-1" value={email} onChange={(e) => setEmail(e.target.value)} />
+        </label>
+        <label className="text-xs text-corp-muted">
+          {hasPassword ? "New password (blank = keep)" : "Password for new accounts"}
+          <input
+            className="jsp-input text-sm mt-1"
+            type="password"
+            autoComplete="new-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        <button
+          className="jsp-btn-primary text-sm"
+          disabled={!email.trim() || (!hasPassword && !password)}
+          onClick={save}
+        >
+          Save
+        </button>
+      </div>
+      {msg ? <div className="text-xs">{msg}</div> : null}
+    </section>
   );
 }
 

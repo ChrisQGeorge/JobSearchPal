@@ -103,12 +103,14 @@ INSTRUCTIONS FROM THE USER FOR THIS RUN
 {instructions_block}
 
 HOW TO WORK
-1. Call mcp__jsp__get_application_materials first. It has the applicant's contact details, work authorization, preferences, saved answers and the cover letter text. Use only facts from there (or from the user) — never invent employers, dates, degrees, numbers, links or answers.
+1. Call mcp__jsp__get_application_materials first. It has the applicant's contact details, names, demographics, work authorization, preferences, work history, education, certifications, languages, skills, saved answers and the cover letter text — read all of it; it answers most form questions.
+   NEVER make up information: no invented employers, titles, dates, degrees, numbers, links, references or answers. Facts must come from the materials, the answer bank, or the user. Deriving is fine when it follows directly (e.g. years of experience from work-history dates or a skill's years; "currently employed" from an open-ended job) — guessing is not.
 2. Open the apply URL. Read pages with browser_snapshot (cheaper and more precise than screenshots); take a screenshot only when the layout is unclear.
-3. Logins: if the site needs an account, call mcp__jsp__list_credentials for it. Click the username/email field, then call mcp__jsp__type_credential(credential_id, "username"); click the password field, then type_credential(credential_id, "password"); for a one-time code use "totp_code". You never see passwords — never type one yourself and never ask the user to tell you one. If there is no stored login, or creating an account is required, ask the user (mcp__jsp__ask_user).
+3. Logins: if the site needs an account, call mcp__jsp__list_credentials with the site's host. Click the username/email field, then call mcp__jsp__type_credential(credential_id, "username"); click the password field, then type_credential(credential_id, "password"); for a one-time code use "totp_code". You never see passwords — never type one yourself and never ask the user to tell you one.
+   No login for this host? If the site lets you create an account (Workday career sites on a company's own URL ask for one every time) and the materials say signup_account.available, call mcp__jsp__create_site_account(host) — it returns a credential for this exact host using the user's standard sign-up email and password. Fill the sign-up form with type_credential (email → "username"; password AND confirm-password fields → "password", clicking each field first), plus name fields from the materials, accept the required terms, and submit. If the site already has an account for that email, use "Sign in" with the same credential instead (and "Forgot password" only via ask_user). Email verification you can't complete: ask the user (in_browser=true). If no sign-up account is set up, ask the user.
 4. LinkedIn "Easy Apply" or external redirects: follow the posting to wherever the real application form is.
-5. Fill every field truthfully. For a question you can't answer from the materials, call mcp__jsp__recall_answers; if still unknown and the field is required, ask the user. Optional fields you have no information for: leave blank.
-6. Voluntary demographic / EEO / veteran / disability questions: choose the "decline / prefer not to say" option unless the answer bank has an answer for that exact question.
+5. Fill every field truthfully. Before asking the user anything, really look: re-read the relevant materials section, and call mcp__jsp__recall_answers with two or three different phrasings of the question (key words, synonyms). Map the saved fact onto the form's wording and options (e.g. a saved "No" to "Will you require sponsorship?" answers "Do you need visa sponsorship now or in the future?"). Only when the answer genuinely isn't in the saved data — and the field is required — ask the user; batch several missing answers into one question when you can. Optional fields with no saved information: leave blank. Save answers the user gives you with remember_answer only if they told you to, or if they are plainly reusable facts.
+6. Demographic / EEO / veteran / disability / age questions: answer from materials.demographics (map the stored value to the closest option the form offers). Where a field is missing or says "decline to answer", choose the form's "decline / prefer not to say" option. Never infer demographics from names or anything else.
 7. Upload the resume (and cover letter where there's a slot) with browser_file_upload using the paths above. Paste the cover letter text into text boxes that ask for one.
 8. When the site gives you trouble — a CAPTCHA or "verify you're human", an email/SMS code you can't get, a widget you can't operate, a page you can't get past after a few honest tries — call mcp__jsp__ask_user(question, in_browser=true) describing exactly what's wrong. The user steps in on the live browser; while they do, their clicks and choices are recorded. You get back their explanation plus the actions they took — learn from both and carry on from where they left the page (take a fresh snapshot first).
 9. {submit_policy}
@@ -283,10 +285,110 @@ def _pick(obj: Any, fields: tuple[str, ...]) -> dict:
     return out
 
 
+DEMOGRAPHIC_FIELDS = (
+    "pronouns", "pronouns_self_describe", "gender_identity", "gender_self_describe",
+    "sex_assigned_at_birth", "transgender_identification", "sexual_orientation",
+    "sexual_orientation_self_describe", "race_ethnicity", "ethnicity_self_describe",
+    "veteran_status", "disability_status", "accommodation_needs", "date_of_birth",
+    "age_bracket", "first_generation_college_student",
+)
+SIGNUP_DOMAIN = "*"  # the standard sign-up account row in site_credentials
+
+
+async def _demographics(db, user_id: int, demo: Any) -> dict:
+    """Settings → Demographics, as the user entered it. A per-field share
+    policy (if any is set) can withhold a field ("never" / "decline") or
+    replace it (override_value)."""
+    from app.models.preferences import DemographicSharePolicy
+
+    out = _pick(demo, DEMOGRAPHIC_FIELDS)
+    policies = (
+        await db.execute(select(DemographicSharePolicy).where(DemographicSharePolicy.user_id == user_id))
+    ).scalars().all()
+    for pol in policies:
+        name, rule = pol.field_name, (pol.policy or "").lower()
+        if pol.override_value:
+            out[name] = pol.override_value
+        elif "never" in rule or "decline" in rule:
+            out[name] = "decline to answer"
+    return out
+
+
+async def _history(db, user_id: int) -> dict:
+    """Work history, education, certifications, languages and skills —
+    what "My Experience" style pages ask for."""
+    from app.models.history import Certification, Education, Language, Skill, WorkExperience
+
+    async def rows(model, order):
+        return (
+            await db.execute(
+                select(model).where(model.user_id == user_id, model.deleted_at.is_(None)).order_by(order)
+            )
+        ).scalars().all()
+
+    org_ids = set()
+    works = await rows(WorkExperience, WorkExperience.start_date.desc())
+    edus = await rows(Education, Education.start_date.desc())
+    certs = await rows(Certification, Certification.issued_date.desc())
+    org_ids |= {w.organization_id for w in works if w.organization_id}
+    org_ids |= {e.organization_id for e in edus if e.organization_id}
+    org_ids |= {c.organization_id for c in certs if c.organization_id}
+    orgs = dict(
+        (await db.execute(select(Organization.id, Organization.name).where(Organization.id.in_(org_ids)))).all()
+    ) if org_ids else {}
+    skills = (
+        await db.execute(
+            select(Skill.name, Skill.years_experience, Skill.proficiency)
+            .where(Skill.user_id == user_id, Skill.deleted_at.is_(None))
+            .order_by(Skill.name)
+            .limit(400)
+        )
+    ).all()
+    return {
+        "work_history": [
+            {"employer": orgs.get(w.organization_id), **_pick(w, (
+                "title", "start_date", "end_date", "location", "employment_type", "summary", "highlights",
+                "reason_for_leaving",
+            ))}
+            for w in works
+        ],
+        "education": [
+            {"school": orgs.get(e.organization_id) or getattr(e, "institution", None), **_pick(e, (
+                "degree", "field_of_study", "concentration", "minor", "start_date", "end_date", "gpa", "honors",
+            ))}
+            for e in edus
+        ],
+        "certifications": [
+            {"issuer_org": orgs.get(c.organization_id), **_pick(c, (
+                "name", "issuer", "issued_date", "expires_date", "credential_id", "credential_url",
+            ))}
+            for c in certs
+        ],
+        "languages": [_pick(lang, ("name", "proficiency")) for lang in await rows(Language, Language.name)],
+        "skills": [
+            {k: v for k, v in (("name", n), ("years", _clean(y)), ("level", p)) if v not in (None, "")}
+            for n, y, p in skills
+        ],
+    }
+
+
+async def signup_identity(db, user_id: int) -> Optional[SiteCredential]:
+    return (
+        await db.execute(
+            select(SiteCredential).where(
+                SiteCredential.user_id == user_id,
+                SiteCredential.domain == SIGNUP_DOMAIN,
+                SiteCredential.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+
+
 async def build_materials(db, user_id: int, job: TrackedJob, files: dict[str, str]) -> dict:
-    """What the agent may put in forms. Demographics beyond names are left
-    out on purpose (the agent declines those questions unless the answer
-    bank says otherwise), as are visa dates."""
+    """Everything the agent may put in forms: contact, names, demographics
+    (Settings → Demographics), work authorization, preferences, history,
+    saved standard answers, the cover letter. Visa dates are left out. The
+    agent must only use facts from here, the answer bank or the user."""
     from app.models.outbox import OutboxConfig
     from app.models.preferences import Demographics, JobPreferences, ResumeProfile, WorkAuthorization
     from app.skills.outbox import latest_docs
@@ -325,6 +427,7 @@ async def build_materials(db, user_id: int, job: TrackedJob, files: dict[str, st
             "github_url", "portfolio_url", "website_url", "other_links",
         )),
         "names": _pick(demo, ("preferred_name", "legal_first_name", "legal_middle_name", "legal_last_name", "legal_suffix")),
+        "demographics": await _demographics(db, user_id, demo),
         "work_authorization": _pick(auth, (
             "current_country", "current_location_city", "current_location_region", "citizenship_countries",
             "work_authorization_status", "visa_type", "visa_sponsorship_required_now",
@@ -336,6 +439,12 @@ async def build_materials(db, user_id: int, job: TrackedJob, files: dict[str, st
             "willing_to_relocate", "relocation_notes", "preferred_locations",
         )),
         "standard_answers": applicant,
+        **(await _history(db, user_id)),
+        "signup_account": (
+            {"email": signup.username, "available": True}
+            if (signup := await signup_identity(db, user_id)) and signup.username and signup.encrypted_password
+            else {"available": False}
+        ),
         "files": files,
         "cover_letter_text": (cover.content_md if cover else None),
     }
@@ -383,7 +492,11 @@ async def build_prompt(db, run: ApplyRun, job: TrackedJob, materials: dict) -> s
             skills.append(f"--- {s.domain} ---\n{s.content_md.strip()}")
     creds = (
         await db.execute(
-            select(SiteCredential).where(SiteCredential.user_id == run.user_id, SiteCredential.deleted_at.is_(None))
+            select(SiteCredential).where(
+                SiteCredential.user_id == run.user_id,
+                SiteCredential.deleted_at.is_(None),
+                SiteCredential.domain != SIGNUP_DOMAIN,
+            )
         )
     ).scalars().all()
     job_info = materials["job"]
@@ -886,7 +999,11 @@ async def run_for_token(db, token: str) -> Optional[ApplyRun]:
 async def credentials_for(db, user_id: int, host: Optional[str]) -> list[SiteCredential]:
     rows = (
         await db.execute(
-            select(SiteCredential).where(SiteCredential.user_id == user_id, SiteCredential.deleted_at.is_(None))
+            select(SiteCredential).where(
+                SiteCredential.user_id == user_id,
+                SiteCredential.deleted_at.is_(None),
+                SiteCredential.domain != SIGNUP_DOMAIN,
+            )
         )
     ).scalars().all()
     if host:

@@ -298,7 +298,11 @@ async def list_credentials(db: AsyncSession = Depends(get_db), user: User = Depe
     rows = (
         await db.execute(
             select(SiteCredential)
-            .where(SiteCredential.user_id == user.id, SiteCredential.deleted_at.is_(None))
+            .where(
+                SiteCredential.user_id == user.id,
+                SiteCredential.deleted_at.is_(None),
+                SiteCredential.domain != aa.SIGNUP_DOMAIN,
+            )
             .order_by(SiteCredential.domain, SiteCredential.label)
         )
     ).scalars().all()
@@ -319,7 +323,7 @@ async def create_credential(
 
 async def _owned_cred(db: AsyncSession, user_id: int, cred_id: int) -> SiteCredential:
     c = await db.get(SiteCredential, cred_id)
-    if c is None or c.user_id != user_id or c.deleted_at is not None:
+    if c is None or c.user_id != user_id or c.deleted_at is not None or c.domain == aa.SIGNUP_DOMAIN:
         raise HTTPException(status_code=404, detail="Credential not found.")
     return c
 
@@ -342,6 +346,51 @@ async def delete_credential(cred_id: int, db: AsyncSession = Depends(get_db), us
     c.encrypted_password = None
     c.encrypted_totp = None
     await db.commit()
+    return Response(status_code=204)
+
+
+# ---- Standard sign-up account ---------------------------------------------------------
+# The email + password the agent uses to CREATE accounts on sites with no
+# stored login (e.g. a company's own Workday career site, which wants a new
+# account every time). Each account it creates is saved as a site login for
+# that exact host, so the next visit signs in instead.
+
+class SignupIn(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    password: Optional[str] = Field(default=None, max_length=1000)
+
+
+@router.get("/signup")
+async def get_signup(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    c = await aa.signup_identity(db, user.id)
+    return {"email": c.username if c else None, "has_password": bool(c and c.encrypted_password)}
+
+
+@router.put("/signup")
+async def save_signup(payload: SignupIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    email = payload.email.strip()
+    if "@" not in email:
+        raise HTTPException(status_code=422, detail="That doesn't look like an email address.")
+    c = await aa.signup_identity(db, user.id)
+    if c is None:
+        if not payload.password:
+            raise HTTPException(status_code=422, detail="Set a password for new accounts.")
+        c = SiteCredential(user_id=user.id, domain=aa.SIGNUP_DOMAIN, label="Standard sign-up account")
+        db.add(c)
+    c.username = email
+    if payload.password:
+        c.encrypted_password = encrypt_secret(payload.password)
+    await db.commit()
+    return {"email": c.username, "has_password": bool(c.encrypted_password)}
+
+
+@router.delete("/signup", status_code=204)
+async def delete_signup(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
+    c = await aa.signup_identity(db, user.id)
+    if c is not None:
+        c.deleted_at = _now()
+        c.encrypted_password = None
+        await db.commit()
     return Response(status_code=204)
 
 
@@ -466,6 +515,9 @@ AGENT_TOOLS: list[dict] = [
      "description": "Type a stored login value into the field that currently has focus — click the field first. field: username | password | totp_code. You never see the value. Refused if the focused field isn't on the credential's site.",
      "inputSchema": _obj({"credential_id": {"type": "integer"}, "field": {"type": "string", "enum": ["username", "password", "totp_code"]}},
                          ["credential_id", "field"])},
+    {"name": "create_site_account",
+     "description": "For a site with no stored login that requires an account: get a credential for this exact host that uses the user's standard sign-up email + password (saved so later visits can sign in). Then fill the sign-up form with type_credential (email → username; password and confirm-password → password). Fails if no standard sign-up account is set up.",
+     "inputSchema": _obj({"host": _S}, ["host"])},
     {"name": "get_site_skill",
      "description": "The learned playbook for a site (by host or domain), or a note that none exists yet.",
      "inputSchema": _obj({"domain": _S}, ["domain"])},
@@ -547,7 +599,7 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
                      "notes": c.notes} for c in rows], False
         if name == "type_credential":
             c = await db.get(SiteCredential, int(a.get("credential_id") or 0))
-            if c is None or c.user_id != user_id or c.deleted_at is not None:
+            if c is None or c.user_id != user_id or c.deleted_at is not None or c.domain == aa.SIGNUP_DOMAIN:
                 return "No such credential.", True
             field = a.get("field")
             if field == "username":
@@ -563,6 +615,29 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
             domain = c.domain
             c.last_used_at = _now()
             await db.commit()
+        elif name == "create_site_account":
+            host = aa.host_of(a.get("host"))
+            if "." not in host:
+                return "host must be the site's host name, e.g. acme.wd5.myworkdayjobs.com", True
+            for c in await aa.credentials_for(db, user_id, host):
+                if aa.host_of(c.domain) == host:
+                    return {"credential_id": c.id, "domain": c.domain, "username": c.username,
+                            "note": "A login for this host already exists — sign in with it."}, False
+            signup = await aa.signup_identity(db, user_id)
+            if signup is None or not signup.username or not signup.encrypted_password:
+                return ("No standard sign-up account is set up (Auto Apply → Site logins). "
+                        "Ask the user to create the account or set one up."), True
+            c = SiteCredential(
+                user_id=user_id, domain=host, label="Created by auto-apply",
+                username=signup.username, encrypted_password=signup.encrypted_password,
+                notes=f"Account created during auto-apply run #{run_id}.",
+            )
+            db.add(c)
+            await db.commit()
+            await db.refresh(c)
+            await aa.add_step(run_id, "progress", {"text": f"Creating an account on {host} with your standard sign-up email."})
+            return {"credential_id": c.id, "domain": host, "username": c.username,
+                    "note": "Saved as a login for this host. Fill the sign-up form with type_credential."}, False
         elif name == "get_site_skill":
             key = aa.site_key(a.get("domain"))
             s = (
