@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1 import api_credentials as api_credentials_router
 from app.api.v1 import auth as auth_router
 from app.api.v1 import autoapply as autoapply_router
+from app.api.v1 import browser_view as browser_view_router
 from app.api.v1 import auth_claude as auth_claude_router
 from app.api.v1 import companion as companion_router
 from app.api.v1 import cover_letter_library as cover_letter_library_router
@@ -224,4 +225,6 @@ app.include_router(email_ingest_router.router, prefix="/api/v1")
 app.include_router(game_router.router, prefix="/api/v1")
 app.include_router(outbox_router.router, prefix="/api/v1")
 app.include_router(autoapply_router.router, prefix="/api/v1")
+# Live view of the auto-apply browser (Caddy routes /browser-view/* here).
+app.include_router(browser_view_router.router)
 sources_router.register(app)
