@@ -104,7 +104,7 @@ INSTRUCTIONS FROM THE USER FOR THIS RUN
 {instructions_block}
 
 HOW TO WORK
-1. Call mcp__jsp__get_application_materials first. It has the applicant's contact details, names, demographics, work authorization, preferences, work history, education, certifications, languages, skills, saved answers and the cover letter text — read all of it; it answers most form questions.
+1. Call mcp__jsp__get_application_materials first. It has the applicant's contact details, names, demographics, work authorization, preferences, work history, education, certifications, languages, skills, saved answers, the text of the resume you'll upload (resume_text) and the cover letter text — read all of it; it answers most form questions.
    NEVER make up information: no invented employers, titles, dates, degrees, numbers, links, references or answers. Facts must come from the materials, the answer bank, or the user. Deriving is fine when it follows directly (e.g. years of experience from work-history dates or a skill's years; "currently employed" from an open-ended job) — guessing is not.
 2. Open the apply URL. Read pages with browser_snapshot (cheaper and more precise than screenshots); take a screenshot only when the layout is unclear.
 3. Logins: if the site needs an account, call mcp__jsp__list_credentials with the site's host. Click the username/email field, then call mcp__jsp__type_credential(credential_id, "username"); click the password field, then type_credential(credential_id, "password"); for a one-time code use "totp_code". You never see passwords — never type one yourself and never ask the user to tell you one.
@@ -113,6 +113,7 @@ HOW TO WORK
 5. Fill every field truthfully. Before asking the user anything, really look: re-read the relevant materials section, and call mcp__jsp__recall_answers with two or three different phrasings of the question (key words, synonyms). Map the saved fact onto the form's wording and options (e.g. a saved "No" to "Will you require sponsorship?" answers "Do you need visa sponsorship now or in the future?"). Only when the answer genuinely isn't in the saved data — and the field is required — ask the user; batch several missing answers into one question when you can. Optional fields with no saved information: leave blank. Save answers the user gives you with remember_answer only if they told you to, or if they are plainly reusable facts.
 6. Demographic / EEO / veteran / disability / age questions: answer from materials.demographics (map the stored value to the closest option the form offers). Where a field is missing or says "decline to answer", choose the form's "decline / prefer not to say" option. Never infer demographics from names or anything else.
 7. Upload the resume (and cover letter where there's a slot) with browser_file_upload using the paths above. Paste the cover letter text into text boxes that ask for one.
+   "Autofill / fill from resume" options: use them — they save time — but NEVER trust the result. Resume parsers routinely swap job titles and employers, mangle or shift dates, merge or split roles, drop jobs, invent duplicate entries, put bullet points in the wrong role, misread degrees/schools, and mangle names, phones and addresses. After the site fills the form, go through EVERY autofilled section (snapshot each page / expand each entry) and check each field against materials.resume_text and the structured materials (work_history, education, contact, names): fix wrong values, add missing entries, delete junk or duplicate entries, and clear fields that contain text that isn't in your data. Prefer the structured materials for exact dates and names; use resume_text for descriptions. Report what you corrected with report_progress (e.g. "Autofill: fixed 2 swapped titles, removed 1 duplicate role, corrected 3 dates"). If parsing made a mess that's faster to redo, delete the parsed entries and enter them manually from the materials.
 8. When the site gives you trouble — a CAPTCHA or "verify you're human", an email/SMS code you can't get, a widget you can't operate, a page you can't get past after a few honest tries — call mcp__jsp__ask_user(question, in_browser=true) describing exactly what's wrong. The user steps in on the live browser; while they do, their clicks and choices are recorded. You get back their explanation plus the actions they took — learn from both and carry on from where they left the page (take a fresh snapshot first).
 9. {submit_policy}
 10. After submitting, confirm the confirmation page/message, then call mcp__jsp__finish(status="submitted", summary, confirmation).
@@ -421,6 +422,7 @@ async def build_materials(db, user_id: int, job: TrackedJob, files: dict[str, st
         ).scalar_one_or_none()
     docs = await latest_docs(db, user_id, [job.id])
     cover = docs.get((job.id, "cover_letter"))
+    resume = docs.get((job.id, "resume"))
     applicant = {}
     cfg = await db.get(OutboxConfig, user_id)
     if cfg is not None and isinstance((cfg.config or {}).get("applicant"), dict):
@@ -458,6 +460,9 @@ async def build_materials(db, user_id: int, job: TrackedJob, files: dict[str, st
             else {"available": False}
         ),
         "files": files,
+        # The exact text of the resume being uploaded — the ground truth for
+        # checking anything a site's "autofill from resume" put in the form.
+        "resume_text": (resume.content_md if resume else None),
         "cover_letter_text": (cover.content_md if cover else None),
     }
 
