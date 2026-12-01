@@ -13,12 +13,18 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONIOENCODING=utf-8 \
     # Tell Claude Code where to look for its config inside the container.
     # We bind-mount the host's ~/.claude here at runtime.
-    CLAUDE_CONFIG_DIR=/root/.claude
+    CLAUDE_CONFIG_DIR=/root/.claude \
+    # apt runs without a terminal — skip the debconf frontend warnings.
+    DEBIAN_FRONTEND=noninteractive
 
 WORKDIR /app
 
 # System deps + Node.js 20 (for the Claude Code CLI). The CLI is a Node package,
 # so the Python image needs Node too.
+# Retry package downloads instead of failing the whole build on one
+# dropped connection to the Debian mirror.
+RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\n' > /etc/apt/apt.conf.d/80-retries
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential \
       gcc \
