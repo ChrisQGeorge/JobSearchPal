@@ -120,13 +120,67 @@ async function request<T>(
   return (await res.json()) as T;
 }
 
+// ---- Short-lived GET cache --------------------------------------------------
+// Page switches remount every page, and each page used to refetch its data
+// from scratch. `api.cached` reuses a recent answer (and shares one
+// in-flight request between callers); `api.peek` hands back the last answer
+// even when stale, so a page can render instantly and refresh behind it.
+// Any write through this client (POST / PUT / DELETE) clears the cache, so
+// nothing you just changed is ever served stale from here.
+const _cache = new Map<string, { at: number; data: unknown }>();
+const _inflight = new Map<string, Promise<unknown>>();
+// Bumped on every clear: a GET that started before a write must not put
+// its (pre-write) answer back into the cache when it lands.
+let _generation = 0;
+
+function clearCache() {
+  _generation += 1;
+  _cache.clear();
+  _inflight.clear();
+}
+
+function fetchAndStore<T>(path: string): Promise<T> {
+  const pending = _inflight.get(path);
+  if (pending) return pending as Promise<T>;
+  const gen = _generation;
+  const p = request<T>(path)
+    .then((data) => {
+      if (gen === _generation) _cache.set(path, { at: Date.now(), data });
+      return data;
+    })
+    .finally(() => {
+      if (_inflight.get(path) === p) _inflight.delete(path);
+    });
+  _inflight.set(path, p);
+  return p;
+}
+
+async function write<T>(path: string, options: RequestInit): Promise<T> {
+  try {
+    return await request<T>(path, options);
+  } finally {
+    clearCache();
+  }
+}
+
 export const api = {
   get: <T>(path: string) => request<T>(path),
+  /** GET, reusing an answer younger than `maxAgeMs` (default 60 s). */
+  cached: <T>(path: string, maxAgeMs = 60_000): Promise<T> => {
+    const hit = _cache.get(path);
+    if (hit && Date.now() - hit.at < maxAgeMs) return Promise.resolve(hit.data as T);
+    return fetchAndStore<T>(path);
+  },
+  /** GET that always hits the server and refreshes the cache entry. */
+  fresh: <T>(path: string) => fetchAndStore<T>(path),
+  /** Last cached answer for `path`, however old — or undefined. */
+  peek: <T>(path: string): T | undefined => _cache.get(path)?.data as T | undefined,
+  clearCache,
   post: <T>(path: string, body?: unknown) =>
-    request<T>(path, { method: "POST", body: body ? JSON.stringify(body) : undefined }),
+    write<T>(path, { method: "POST", body: body ? JSON.stringify(body) : undefined }),
   put: <T>(path: string, body?: unknown) =>
-    request<T>(path, { method: "PUT", body: body ? JSON.stringify(body) : undefined }),
-  delete: <T>(path: string) => request<T>(path, { method: "DELETE" }),
+    write<T>(path, { method: "PUT", body: body ? JSON.stringify(body) : undefined }),
+  delete: <T>(path: string) => write<T>(path, { method: "DELETE" }),
 };
 
 /**

@@ -57,7 +57,7 @@ export function CompanionDock() {
   useEffect(() => {
     let cancelled = false;
     api
-      .get("/api/v1/auth/me")
+      .cached("/api/v1/auth/me", 300_000)
       .then(() => {
         if (!cancelled) setAuthed(true);
       })

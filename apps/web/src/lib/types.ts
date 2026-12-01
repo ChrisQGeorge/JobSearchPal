@@ -217,6 +217,18 @@ export const EDUCATION_REQUIRED: EducationRequired[] = [
   "phd",
 ];
 
+/** GET /api/v1/jobs/lite — every job as a tiny row, for pickers, the
+ * dashboard and the command palette (no per-row enrichment). */
+export type JobLite = {
+  id: number;
+  title: string;
+  organization_name: string | null;
+  status: JobStatus;
+  location: string | null;
+  date_applied: string | null;
+  updated_at: string;
+};
+
 export type TrackedJobSummary = {
   id: number;
   title: string;

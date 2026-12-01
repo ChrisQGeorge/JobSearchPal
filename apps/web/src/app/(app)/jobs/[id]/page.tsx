@@ -442,8 +442,11 @@ function ReviewAction({
   const fetchQueue = useCallback(async (): Promise<number[]> => {
     // scoredOnlyParam() keeps "Next →" consistent with the pipeline
     // panels' "Scored jobs only" toggle (shared localStorage key).
-    const out = await api.get<{ ids: number[] }>(
+    // Cached briefly: j/k between jobs reuses it; any status change
+    // (a write) clears the cache, so the queue is fresh after triage.
+    const out = await api.cached<{ ids: number[] }>(
       `/api/v1/jobs/review-queue${scoredOnlyParam()}`,
+      30_000,
     );
     const next = out.ids ?? [];
     setIds(next);
@@ -818,8 +821,11 @@ function ApplyAction({
 
   const fetchQueue = useCallback(async (): Promise<number[]> => {
     // Mirrors the review-queue fetch above — honor "Scored jobs only".
-    const out = await api.get<{ ids: number[] }>(
+    // Cached briefly: j/k between jobs reuses it; any status change
+    // (a write) clears the cache, so the queue is fresh after triage.
+    const out = await api.cached<{ ids: number[] }>(
       `/api/v1/jobs/apply-queue${scoredOnlyParam()}`,
+      30_000,
     );
     const next = out.ids ?? [];
     setIds(next);

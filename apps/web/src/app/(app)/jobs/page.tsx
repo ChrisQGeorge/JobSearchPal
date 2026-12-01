@@ -285,28 +285,20 @@ export default function JobTrackerPage() {
 
   async function refresh() {
     const mySeq = ++refreshSeqRef.current;
-    setLoading(true);
     setRefreshErr(null);
-    // Clear immediately on a filter-driven refresh so stale rows from
-    // the previous filter don't visibly persist while the new fetch
-    // is in flight. "Loading..." shows in their place.
-    setItems([]);
-    try {
-      // ONE round-trip — backend builds jobs + counts + prefs in a single
-      // session. Previous version fanned out three parallel calls, each
-      // grabbing its own pool connection. The fan-out compounded retries
-      // and produced ECONNRESET cascades on this page specifically.
-      const params = new URLSearchParams();
-      if (statusFilter) params.set("status", statusFilter);
-      type TrackerView = {
-        jobs: TrackedJobSummary[];
-        counts: { counts: Record<string, number>; total: number };
-        prefs: typeof prefs;
-      };
-      const data = await api.get<TrackerView>(
-        `/api/v1/jobs/tracker-view?${params.toString()}`,
-      );
-      if (mySeq !== refreshSeqRef.current) return; // stale response, drop
+    // ONE round-trip — backend builds jobs + counts + prefs in a single
+    // session. Previous version fanned out three parallel calls, each
+    // grabbing its own pool connection. The fan-out compounded retries
+    // and produced ECONNRESET cascades on this page specifically.
+    const params = new URLSearchParams();
+    if (statusFilter) params.set("status", statusFilter);
+    const path = `/api/v1/jobs/tracker-view?${params.toString()}`;
+    type TrackerView = {
+      jobs: TrackedJobSummary[];
+      counts: { counts: Record<string, number>; total: number };
+      prefs: typeof prefs;
+    };
+    function show(data: TrackerView) {
       // Hide negative-connotation statuses unless the user has explicitly
       // filtered to one of them or flipped the "show closed" toggle on.
       const visible =
@@ -317,6 +309,22 @@ export default function JobTrackerPage() {
       setItems(visible);
       setCounts(data.counts.counts as Partial<Record<JobStatus, number>>);
       setPrefs(data.prefs ?? {});
+    }
+    // Seen this exact view earlier in the session (e.g. coming back from a
+    // job page): show it instantly and refresh behind it. Otherwise clear,
+    // so rows from the previous filter don't linger while loading.
+    const seen = api.peek<TrackerView>(path);
+    if (seen) {
+      show(seen);
+      setLoading(false);
+    } else {
+      setLoading(true);
+      setItems([]);
+    }
+    try {
+      const data = await api.fresh<TrackerView>(path);
+      if (mySeq !== refreshSeqRef.current) return; // stale response, drop
+      show(data);
     } catch (e) {
       if (mySeq !== refreshSeqRef.current) return;
       setRefreshErr(

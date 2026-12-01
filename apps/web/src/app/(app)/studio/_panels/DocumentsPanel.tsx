@@ -8,7 +8,7 @@ import {
   DOC_TYPES,
   type DocType,
   type GeneratedDocument,
-  type TrackedJobSummary,
+  type JobLite,
 } from "@/lib/types";
 
 type DocFilter = "all" | DocType;
@@ -16,7 +16,7 @@ type DocFilter = "all" | DocType;
 export function DocumentsPanel() {
   const router = useRouter();
   const [docs, setDocs] = useState<GeneratedDocument[]>([]);
-  const [jobs, setJobs] = useState<TrackedJobSummary[]>([]);
+  const [jobs, setJobs] = useState<JobLite[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [filterType, setFilterType] = useState<DocFilter>("all");
@@ -35,7 +35,7 @@ export function DocumentsPanel() {
     try {
       const [d, j] = await Promise.all([
         api.get<GeneratedDocument[]>("/api/v1/documents"),
-        api.get<TrackedJobSummary[]>("/api/v1/jobs"),
+        api.cached<JobLite[]>("/api/v1/jobs/lite", 30_000),
       ]);
       setDocs(d);
       setJobs(j);
@@ -376,7 +376,7 @@ function StudioListRow({
   onToggleSelected,
 }: {
   doc: GeneratedDocument;
-  job: TrackedJobSummary | null;
+  job: JobLite | null;
   onDelete: () => void;
   onTagsChange: (next: string[]) => void | Promise<void>;
   onTagClick: (tag: string) => void;
@@ -556,7 +556,7 @@ function NewDocumentForm({
   onCancel,
   onCreated,
 }: {
-  jobs: TrackedJobSummary[];
+  jobs: JobLite[];
   onCancel: () => void;
   onCreated: (doc: GeneratedDocument) => void;
 }) {

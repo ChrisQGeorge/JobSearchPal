@@ -16,7 +16,7 @@ import { api } from "@/lib/api";
 import type {
   GeneratedDocument,
   Skill,
-  TrackedJobSummary,
+  JobLite,
 } from "@/lib/types";
 
 type Org = { id: number; name: string };
@@ -36,7 +36,7 @@ export function CommandPalette() {
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const [hydrated, setHydrated] = useState(false);
-  const [jobs, setJobs] = useState<TrackedJobSummary[]>([]);
+  const [jobs, setJobs] = useState<JobLite[]>([]);
   const [orgs, setOrgs] = useState<Org[]>([]);
   const [docs, setDocs] = useState<GeneratedDocument[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
@@ -68,8 +68,8 @@ export function CommandPalette() {
     if (!open || hydrated) return;
     Promise.all([
       api
-        .get<TrackedJobSummary[]>("/api/v1/jobs")
-        .catch(() => [] as TrackedJobSummary[]),
+        .cached<JobLite[]>("/api/v1/jobs/lite", 30_000)
+        .catch(() => [] as JobLite[]),
       api.get<Org[]>("/api/v1/organizations").catch(() => [] as Org[]),
       api
         .get<GeneratedDocument[]>("/api/v1/documents")

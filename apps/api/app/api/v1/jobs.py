@@ -261,6 +261,24 @@ def _company_key(name: Optional[str]) -> str:
     return " ".join(w for w in words if w not in _COMPANY_SUFFIXES)
 
 
+def _json_num(v: object) -> Optional[float]:
+    """A scalar pulled out of a JSON column in SQL: MySQL hands numbers
+    back as text ("0.42"), SQLite as numbers; JSON null as "null"/None."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(str(v))
+    except ValueError:
+        return None
+
+
+def _json_int(v: object) -> Optional[int]:
+    n = _json_num(v)
+    return int(n) if n is not None and n == int(n) else None
+
+
 async def _compute_job_summaries(
     db: AsyncSession,
     user: User,
@@ -280,8 +298,9 @@ async def _compute_job_summaries(
     # other unused Text/JSON blobs. At a few thousand jobs that's tens of
     # MB shipped just to draw a list. load_only keeps these as ORM objects
     # (so the JSON-reading logic below is unchanged) while deferring the
-    # heavy columns we never touch here. fit_summary / jd_analysis /
-    # required_skills ARE listed because the derived fields need them.
+    # heavy columns we never touch here. required_skills IS listed (the
+    # live skill-match fallback needs it); fit_summary / jd_analysis are
+    # read as individual scalars in SQL, below.
     stmt = (
         select(TrackedJob)
         .options(
@@ -302,8 +321,6 @@ async def _compute_job_summaries(
                 TrackedJob.experience_years_min,
                 TrackedJob.experience_years_max,
                 TrackedJob.employment_type,
-                TrackedJob.fit_summary,
-                TrackedJob.jd_analysis,
                 TrackedJob.required_skills,
             )
         )
@@ -311,13 +328,35 @@ async def _compute_job_summaries(
             TrackedJob.user_id == user.id, TrackedJob.deleted_at.is_(None)
         )
     )
+    # fit_summary / jd_analysis are JSON blobs (the full Jev / LLM analysis,
+    # KBs per job). The row only shows a handful of scalars from them, so
+    # pull exactly those in SQL instead of shipping + parsing every blob.
+    _fs, _jda = TrackedJob.fit_summary, TrackedJob.jd_analysis
+    _dialect = db.get_bind().dialect.name
+    _rf_len = (
+        func.json_array_length(_jda, "$.red_flags")
+        if _dialect == "sqlite"
+        else func.json_length(_jda, "$.red_flags")
+    )
+    stmt = stmt.add_columns(
+        _fs["score"].as_string().label("fs_score"),
+        _fs["skill_match_total"].as_string().label("fs_smt"),
+        _fs["skill_match_have"].as_string().label("fs_smh"),
+        _fs["skill_match_pct"].as_string().label("fs_smp"),
+        _jda["engine"].as_string().label("jda_engine"),
+        _jda["recommendation"].as_string().label("jda_rec"),
+        _jda["apply_probability"].as_string().label("jda_ap"),
+        _rf_len.label("jda_rf"),
+    )
     if status:
         _validate_status(status)
         stmt = stmt.where(TrackedJob.status == status)
     if q:
         stmt = stmt.where(TrackedJob.title.ilike(f"%{q}%"))
     stmt = stmt.order_by(TrackedJob.updated_at.desc())
-    jobs = list((await db.execute(stmt)).scalars().all())
+    rows = (await db.execute(stmt)).all()
+    jobs = [r[0] for r in rows]
+    extracted = {r[0].id: r for r in rows}
 
     # Hydrate organization names + industries and interview-round counts
     # in bulk. Industry rides along for the tracker's Industry column.
@@ -344,10 +383,7 @@ async def _compute_job_summaries(
     # lazily and only if at least one such legacy job exists, so a fully
     # migrated dataset does zero skill-match work + one fewer query.
     def _job_has_stored_skill_match(j: TrackedJob) -> bool:
-        fs = j.fit_summary
-        return isinstance(fs, dict) and isinstance(
-            fs.get("skill_match_total"), int
-        )
+        return _json_int(extracted[j.id].fs_smt) is not None
 
     needs_live_skill_match = any(
         not _job_has_stored_skill_match(j)
@@ -503,24 +539,15 @@ async def _compute_job_summaries(
 
     out: list[TrackedJobSummary] = []
     for j in jobs:
-        fit_score: Optional[int] = None
-        fs = j.fit_summary
-        if isinstance(fs, dict):
-            raw = fs.get("score")
-            if isinstance(raw, (int, float)):
-                fit_score = int(raw)
-        red_flag_count = 0
+        x = extracted[j.id]
+        score = _json_num(x.fs_score)
+        fit_score: Optional[int] = int(score) if score is not None else None
+        red_flag_count = int(x.jda_rf or 0)
         jev_rec: Optional[str] = None
         jev_p: Optional[float] = None
-        jda = j.jd_analysis
-        if isinstance(jda, dict):
-            rfs = jda.get("red_flags")
-            if isinstance(rfs, list):
-                red_flag_count = len(rfs)
-            if jda.get("engine") == "jev" and jda.get("recommendation") in ("go", "maybe", "no-go"):
-                jev_rec = jda["recommendation"]
-                ap = jda.get("apply_probability")
-                jev_p = float(ap) if isinstance(ap, (int, float)) else None
+        if x.jda_engine == "jev" and x.jda_rec in ("go", "maybe", "no-go"):
+            jev_rec = x.jda_rec
+            jev_p = _json_num(x.jda_ap)
 
         # Skill-match heatmap. Prefer the value denormalized onto
         # fit_summary at score time; only compute live for legacy jobs
@@ -528,10 +555,10 @@ async def _compute_job_summaries(
         skill_match_pct: Optional[int] = None
         skill_match_have: Optional[int] = None
         skill_match_total: Optional[int] = None
-        if isinstance(fs, dict) and isinstance(fs.get("skill_match_total"), int):
-            skill_match_total = fs.get("skill_match_total")
-            skill_match_have = fs.get("skill_match_have")
-            skill_match_pct = fs.get("skill_match_pct")
+        if _job_has_stored_skill_match(j):
+            skill_match_total = _json_int(x.fs_smt)
+            skill_match_have = _json_int(x.fs_smh)
+            skill_match_pct = _json_int(x.fs_smp)
         else:
             req = j.required_skills if isinstance(j.required_skills, list) else None
             if req:
@@ -596,6 +623,44 @@ async def list_jobs(
     user: User = Depends(get_current_user),
 ) -> list[TrackedJobSummary]:
     return await _compute_job_summaries(db, user, status, q)
+
+
+@router.get("/lite")
+async def list_jobs_lite(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[dict]:
+    """Every job as a tiny row (id, title, company, status, location,
+    dates) — for pickers, the dashboard and the command palette, which
+    need the whole list but none of the tracker's per-row enrichment."""
+    rows = (
+        await db.execute(
+            select(
+                TrackedJob.id,
+                TrackedJob.title,
+                Organization.name,
+                TrackedJob.status,
+                TrackedJob.location,
+                TrackedJob.date_applied,
+                TrackedJob.updated_at,
+            )
+            .outerjoin(Organization, Organization.id == TrackedJob.organization_id)
+            .where(TrackedJob.user_id == user.id, TrackedJob.deleted_at.is_(None))
+            .order_by(TrackedJob.updated_at.desc())
+        )
+    ).all()
+    return [
+        {
+            "id": r[0],
+            "title": r[1],
+            "organization_name": r[2],
+            "status": r[3],
+            "location": r[4],
+            "date_applied": r[5],
+            "updated_at": r[6],
+        }
+        for r in rows
+    ]
 
 
 @router.get("/tracker-view")
@@ -1405,7 +1470,6 @@ async def review_queue(
                 TrackedJob.organization_id,
                 TrackedJob.location,
                 TrackedJob.date_discovered,
-                TrackedJob.fit_summary,
                 TrackedJob.status,
             )
         )
@@ -1421,14 +1485,17 @@ async def review_queue(
             TrackedJob.id.asc(),
         )
     )
-    rows = list((await db.execute(stmt)).scalars().all())
+    # Only the fit score out of the fit_summary JSON (read in SQL).
+    rows, scores = [], {}
+    for r, sc in (await db.execute(stmt.add_columns(TrackedJob.fit_summary["score"].as_string()))).all():
+        rows.append(r)
+        n = _json_num(sc)
+        scores[r.id] = int(n) if n is not None and n == int(n) else n
     if scored_only:
-        # fit_summary is JSON — filtering in Python keeps this portable
-        # and the queue is already a bounded, narrow-column list.
+        # Filter on the score read above (keeps this portable).
         rows = [
             r for r in rows
-            if isinstance(r.fit_summary, dict)
-            and r.fit_summary.get("score") is not None
+            if scores[r.id] is not None
         ]
     org_ids = {r.organization_id for r in rows if r.organization_id}
     org_names = await _org_names_for(db, org_ids)
@@ -1444,11 +1511,7 @@ async def review_queue(
             "date_discovered": (
                 r.date_discovered.isoformat() if r.date_discovered else None
             ),
-            "fit_score": (
-                (r.fit_summary or {}).get("score")
-                if isinstance(r.fit_summary, dict)
-                else None
-            ),
+            "fit_score": scores[r.id],
             "status": r.status,
         }
         for r in rows
@@ -1505,7 +1568,6 @@ async def apply_queue(
                 TrackedJob.organization_id,
                 TrackedJob.location,
                 TrackedJob.date_discovered,
-                TrackedJob.fit_summary,
                 TrackedJob.status,
             )
         )
@@ -1521,12 +1583,16 @@ async def apply_queue(
             TrackedJob.id.asc(),
         )
     )
-    rows = list((await db.execute(stmt)).scalars().all())
+    # Only the fit score out of the fit_summary JSON (read in SQL).
+    rows, scores = [], {}
+    for r, sc in (await db.execute(stmt.add_columns(TrackedJob.fit_summary["score"].as_string()))).all():
+        rows.append(r)
+        n = _json_num(sc)
+        scores[r.id] = int(n) if n is not None and n == int(n) else n
     if scored_only:
         rows = [
             r for r in rows
-            if isinstance(r.fit_summary, dict)
-            and r.fit_summary.get("score") is not None
+            if scores[r.id] is not None
         ]
 
     # Document-readiness ranking: jobs whose tailored resume + cover
@@ -1579,11 +1645,7 @@ async def apply_queue(
             "date_discovered": (
                 r.date_discovered.isoformat() if r.date_discovered else None
             ),
-            "fit_score": (
-                (r.fit_summary or {}).get("score")
-                if isinstance(r.fit_summary, dict)
-                else None
-            ),
+            "fit_score": scores[r.id],
             "status": r.status,
             "has_resume": "resume" in docs_by_job.get(r.id, ()),
             "has_cover_letter": "cover_letter" in docs_by_job.get(r.id, ()),

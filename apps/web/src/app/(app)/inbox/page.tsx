@@ -12,7 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 import { PageShell } from "@/components/PageShell";
 import { GmailAutomationPanel } from "./_panels/GmailAutomationPanel";
 import { api, ApiError } from "@/lib/api";
-import { type JobStatus, type TrackedJobSummary } from "@/lib/types";
+import { type JobStatus, type JobLite } from "@/lib/types";
 
 type Classification = {
   intent?: string;
@@ -106,7 +106,7 @@ export default function EmailInboxPage() {
 
   // Selection
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [jobs, setJobs] = useState<TrackedJobSummary[]>([]);
+  const [jobs, setJobs] = useState<JobLite[]>([]);
 
   async function refresh() {
     setLoading(true);
@@ -146,7 +146,7 @@ export default function EmailInboxPage() {
 
   useEffect(() => {
     api
-      .get<TrackedJobSummary[]>("/api/v1/jobs")
+      .cached<JobLite[]>("/api/v1/jobs/lite", 30_000)
       .then(setJobs)
       .catch(() => setJobs([]));
   }, []);
@@ -354,7 +354,7 @@ function ReviewPanel({
   onUpdated,
 }: {
   email: ParsedEmail;
-  jobs: TrackedJobSummary[];
+  jobs: JobLite[];
   onUpdated: () => void | Promise<void>;
 }) {
   const cls = email.classification ?? {};

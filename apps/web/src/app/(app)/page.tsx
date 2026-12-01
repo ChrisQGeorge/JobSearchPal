@@ -9,7 +9,7 @@ import { api, ApiError } from "@/lib/api";
 import {
   JOB_STATUSES,
   type JobStatus,
-  type TrackedJobSummary,
+  type JobLite,
   type UserOut,
 } from "@/lib/types";
 
@@ -47,13 +47,13 @@ const FUNNEL: JobStatus[] = [
 export default function DashboardPage() {
   const router = useRouter();
   const [user, setUser] = useState<UserOut | null>(null);
-  const [jobs, setJobs] = useState<TrackedJobSummary[]>([]);
+  const [jobs, setJobs] = useState<JobLite[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     Promise.all([
-      api.get<UserOut>("/api/v1/auth/me"),
-      api.get<TrackedJobSummary[]>("/api/v1/jobs"),
+      api.cached<UserOut>("/api/v1/auth/me", 300_000),
+      api.cached<JobLite[]>("/api/v1/jobs/lite", 30_000),
     ])
       .then(([u, js]) => {
         setUser(u);
@@ -241,7 +241,7 @@ type Metrics = {
   activitySeries: Array<{ date: string; count: number }>;
 };
 
-function computeMetrics(jobs: TrackedJobSummary[]): Metrics {
+function computeMetrics(jobs: JobLite[]): Metrics {
   // The dashboard counts ghosted as lost (an application nobody answered
   // is an application lost); the tracker keeps them distinct.
   const statusCounts = new Map<JobStatus, number>();
@@ -513,7 +513,7 @@ function SourceFunnelPanel() {
 
   useEffect(() => {
     api
-      .get<FunnelRow[]>("/api/v1/metrics/funnel-by-source")
+      .cached<FunnelRow[]>("/api/v1/metrics/funnel-by-source", 60_000)
       .then((r) => setRows(r))
       .catch((e) =>
         setErr(
@@ -627,7 +627,7 @@ function StrategyPanel() {
   // result outlives the request (and the page).
   useEffect(() => {
     api
-      .get<StrategyLatest>("/api/v1/metrics/strategy/latest")
+      .cached<StrategyLatest>("/api/v1/metrics/strategy/latest", 60_000)
       .then((d) => {
         if (d.result) {
           setResult(d.result);
