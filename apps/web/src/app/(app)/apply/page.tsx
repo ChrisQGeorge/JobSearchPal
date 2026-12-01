@@ -25,6 +25,8 @@ type Run = {
   model: string | null;
   pending_question: string | null;
   awaiting: "question" | "approval" | null;
+  in_browser: boolean;
+  interventions: number;
   summary: string | null;
   confirmation: string | null;
   error: string | null;
@@ -288,6 +290,15 @@ function stepLine(s: Step): { tone: string; text: string } {
       return { tone: "text-amber-300", text: `Asked you: ${String(p.question ?? "")}` };
     case "answer":
       return { tone: "text-green-300", text: `You: ${String(p.answer ?? "")}` };
+    case "intervention": {
+      const acts = (p.actions as string[] | undefined) ?? [];
+      return {
+        tone: "text-green-300",
+        text:
+          `You stepped in on ${String(p.domain ?? "the site")}` +
+          (acts.length ? `:\n  · ${acts.join("\n  · ")}` : " (no browser actions recorded)"),
+      };
+    }
     case "error":
       return { tone: "text-corp-danger", text: String(p.text ?? "") };
     case "finish":
@@ -390,7 +401,11 @@ function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }
       {run.state === "awaiting_user" && run.pending_question ? (
         <section className="jsp-card p-3 border-l-4 border-l-amber-500 space-y-2">
           <div className="text-sm font-medium text-amber-300">
-            {run.awaiting === "approval" ? "The agent is ready to submit" : "The agent needs you"}
+            {run.awaiting === "approval"
+              ? "The agent is ready to submit"
+              : run.in_browser
+                ? "The agent is stuck — step in on the browser"
+                : "The agent needs you"}
           </div>
           <div className="text-sm whitespace-pre-wrap">{run.pending_question}</div>
           {run.awaiting === "approval" ? (
@@ -413,9 +428,21 @@ function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }
             </>
           ) : (
             <>
+              {run.in_browser ? (
+                <p className="text-xs text-corp-muted">
+                  Turn on <strong>Take control</strong> in the live view above and get past it yourself. Your clicks,
+                  choices and page changes are recorded (never what you type). Then say below what the problem was
+                  and what you did — the agent continues from there, and this site gets a skill so it goes smoothly
+                  next time.
+                </p>
+              ) : null}
               <textarea
                 className="jsp-input text-sm min-h-[60px]"
-                placeholder="Your answer (or “done” after handling it in the live view)"
+                placeholder={
+                  run.in_browser
+                    ? "What was wrong and what you did — e.g. “a cookie banner covered the button; I accepted it and used Apply Manually”"
+                    : "Your answer"
+                }
                 value={answer}
                 onChange={(e) => setAnswer(e.target.value)}
               />
@@ -423,14 +450,16 @@ function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }
                 <button
                   className="jsp-btn-primary text-sm"
                   disabled={busy || !answer.trim()}
-                  onClick={() => act("answer", { answer, remember })}
+                  onClick={() => act("answer", { answer, remember: remember && !run.in_browser })}
                 >
                   Send
                 </button>
-                <label className="flex items-center gap-1.5 text-xs">
-                  <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-                  Remember this answer for future applications
-                </label>
+                {!run.in_browser ? (
+                  <label className="flex items-center gap-1.5 text-xs">
+                    <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+                    Remember this answer for future applications
+                  </label>
+                ) : null}
               </div>
             </>
           )}
@@ -605,9 +634,9 @@ function SkillsPanel() {
   return (
     <div className="space-y-3">
       <p className="text-xs text-corp-muted">
-        Playbooks the agent writes for each site after a run (how to log in, where the form is, tricky widgets) and
-        reads before its next visit — so common sites like Workday, Greenhouse or LinkedIn get faster and more
-        reliable. Edit them to steer it.
+        Playbooks for sites that gave the agent trouble. A skill is only written when the agent got stuck and you
+        stepped in: it&apos;s built from what you said the problem was and what you did in the browser, and the agent
+        reads it the next time it&apos;s on that site. Edit them to steer it.
       </p>
       <section className="jsp-card p-3 flex gap-2 items-end flex-wrap">
         <label className="text-xs text-corp-muted">
@@ -629,7 +658,9 @@ function SkillsPanel() {
         <SkillEditor domain={open} draft={draft} setDraft={setDraft} onSave={() => save(open)} onCancel={() => setOpen(null)} />
       ) : null}
       {msg ? <div className="text-xs text-corp-danger">{msg}</div> : null}
-      {rows.length === 0 ? <p className="text-xs text-corp-muted">No skills yet — they appear after the first runs.</p> : null}
+      {rows.length === 0 ? (
+        <p className="text-xs text-corp-muted">No skills yet — they appear after you help the agent past a tricky site.</p>
+      ) : null}
       {rows.map((s) => (
         <section key={s.id} className="jsp-card p-3 space-y-2">
           <div className="flex items-center gap-2 flex-wrap">

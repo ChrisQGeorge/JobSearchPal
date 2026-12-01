@@ -81,6 +81,8 @@ def _run_out(r: ApplyRun, title: Optional[str] = None, company: Optional[str] = 
         "model": r.model,
         "pending_question": r.pending_question,
         "awaiting": res.get("awaiting"),
+        "in_browser": bool(res.get("in_browser")),
+        "interventions": len(res.get("interventions") or []),
         "approved": res.get("approved"),
         "summary": res.get("summary"),
         "confirmation": res.get("confirmation"),
@@ -468,7 +470,7 @@ AGENT_TOOLS: list[dict] = [
      "description": "The learned playbook for a site (by host or domain), or a note that none exists yet.",
      "inputSchema": _obj({"domain": _S}, ["domain"])},
     {"name": "save_site_skill",
-     "description": "Replace the site's playbook with an updated, concise markdown version (merge in what you learned; no personal data, answers or credentials). Call before finishing for every site you worked on.",
+     "description": "Only for a site where the user had to step in during this run: replace its playbook with an updated, concise markdown version built from the user's explanation and recorded actions (merge with the existing one; no personal data, typed values, answers or credentials).",
      "inputSchema": _obj({"domain": _S, "content_md": _S}, ["domain", "content_md"])},
     {"name": "recall_answers",
      "description": "Search the applicant's saved answers to application questions. query = a few words from the question; omit to list recent ones.",
@@ -480,8 +482,8 @@ AGENT_TOOLS: list[dict] = [
      "description": "Tell the user what you're doing (shown live on the Auto Apply page).",
      "inputSchema": _obj({"message": _S}, ["message"])},
     {"name": "ask_user",
-     "description": "Ask the user something you can't find out yourself, or ask them to act in the live browser (CAPTCHA, verification code). Blocks until they reply (up to 30 min); returns their answer.",
-     "inputSchema": _obj({"question": _S}, ["question"])},
+     "description": "Ask the user something you can't find out yourself, or — with in_browser=true — ask them to step in on the live browser when a site gives you trouble (CAPTCHA, verification code, a widget or page you can't get past). Blocks until they reply (up to 30 min). Returns their answer plus the actions they took in the browser meanwhile.",
+     "inputSchema": _obj({"question": _S, "in_browser": {"type": "boolean"}}, ["question"])},
     {"name": "request_submit_approval",
      "description": "Before the final submit: summarize what you entered and wait for the user. Returns 'APPROVED…' or 'REJECTED: <note>'. Not needed when auto-submit is on (returns APPROVED immediately).",
      "inputSchema": _obj({"summary": _S}, ["summary"])},
@@ -506,7 +508,7 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
         q = str(a.get("question") or "").strip()
         if not q:
             return "question is required", True
-        return await aa.wait_for_user(run_id, q, "question", label), False
+        return await aa.wait_for_user(run_id, q, "question", label, bool(a.get("in_browser"))), False
     if name == "request_submit_approval":
         summary = str(a.get("summary") or "").strip()
         async with Session() as db:
@@ -571,10 +573,22 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
             content = str(a.get("content_md") or "").strip()[:30_000]
             if not content:
                 return "content_md is required", True
+            key = aa.site_key(a.get("domain"))
+            run = await db.get(ApplyRun, run_id)
+            helped = {iv.get("domain") for iv in (run.result or {}).get("interventions") or []}
+            if key not in helped:
+                return (
+                    f"Not saved: skills are only written for sites where the user had to step in, and "
+                    f"they haven't on {key} in this run. If {key} is giving you trouble, ask the user "
+                    f"(ask_user with in_browser=true)."
+                ), True
             try:
-                s = await upsert_skill(db, user_id, str(a.get("domain") or ""), content, "agent")
+                s = await upsert_skill(db, user_id, key, content, "agent")
             except ValueError as exc:
                 return str(exc), True
+            res = dict(run.result or {})
+            res["skills_saved"] = sorted({*res.get("skills_saved", []), s.domain})
+            run.result = res
             await db.commit()
             await aa.add_step(run_id, "progress", {"text": f"Updated the site skill for {s.domain}."})
             return f"Saved the skill for {s.domain}.", False

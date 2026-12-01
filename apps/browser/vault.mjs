@@ -9,6 +9,8 @@
 //   GET  /health   → { ok, connected, tabs: [{ url, title }] }
 //   POST /type     → { text, domain } — insert text into the focused field
 //   POST /reset    → close extra tabs, leave one on about:blank
+//   POST /record/start, /record/stop → record what the USER does while the
+//                  agent waits for them (stop returns the events)
 //
 // Internal docker network only; every request carries x-browser-key.
 
@@ -69,6 +71,88 @@ async function focusedFrame() {
   return null;
 }
 
+// ---- Recording the user's intervention -------------------------------------
+// While the agent waits for the user (stuck page, CAPTCHA, odd widget), we
+// record what the user does in the browser so the agent can continue from
+// it and the site's skill can be written from it. Recorded: navigations,
+// clicks (element role/text/label), dropdown / checkbox / radio choices,
+// file pickers and form submits. NEVER recorded: what is typed into text
+// fields — only that a field was filled.
+const RECORDER = `(() => {
+  if (window.__jspRecorderInstalled) return;
+  window.__jspRecorderInstalled = true;
+  const txt = (s) => String(s || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+  const labelOf = (el) => {
+    if (!el || !el.getAttribute) return "";
+    const aria = el.getAttribute("aria-label");
+    if (aria) return txt(aria);
+    if (el.labels && el.labels[0]) return txt(el.labels[0].innerText);
+    const by = el.getAttribute("aria-labelledby");
+    if (by) {
+      const ref = document.getElementById(by.split(" ")[0]);
+      if (ref) return txt(ref.innerText);
+    }
+    return txt(el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "");
+  };
+  const describe = (el) => ({
+    tag: el.tagName ? el.tagName.toLowerCase() : "",
+    role: (el.getAttribute && el.getAttribute("role")) || undefined,
+    type: (el.getAttribute && el.getAttribute("type")) || undefined,
+    text: ["input", "textarea", "select"].includes((el.tagName || "").toLowerCase()) ? undefined : txt(el.innerText),
+    label: labelOf(el) || undefined,
+    id: el.id || undefined,
+  });
+  const send = (ev) => { try { window.__jspRecord && window.__jspRecord(ev); } catch (e) {} };
+  document.addEventListener("click", (e) => {
+    const el = (e.target.closest && e.target.closest("a,button,[role=button],[role=option],[role=tab],[role=menuitem],[role=checkbox],[role=radio],[role=combobox],label,summary,input,select")) || e.target;
+    send({ type: "click", el: describe(el) });
+  }, true);
+  document.addEventListener("change", (e) => {
+    const el = e.target;
+    if (!el || !el.tagName) return;
+    const d = describe(el);
+    const t = String(el.type || "").toLowerCase();
+    if (el.tagName === "SELECT") d.chosen = txt(el.options[el.selectedIndex] && el.options[el.selectedIndex].text);
+    else if (t === "checkbox" || t === "radio") d.checked = !!el.checked;
+    else if (t === "file") d.files = el.files ? el.files.length : 0;
+    else d.filled = !!el.value;
+    send({ type: "change", el: d });
+  }, true);
+  document.addEventListener("submit", (e) => send({ type: "submit", el: describe(e.target) }), true);
+})();`;
+
+let recording = null; // { events: [] } while active
+const preparedContexts = new WeakSet();
+
+function record(ev) {
+  if (!recording) return;
+  const last = recording.events[recording.events.length - 1];
+  const key = JSON.stringify(ev);
+  if (last && JSON.stringify(last) === key) return;
+  if (recording.events.length < 500) recording.events.push({ ...ev, t: Date.now() });
+}
+
+async function prepareRecording() {
+  const b = await browser();
+  for (const ctx of b.contexts()) {
+    if (!preparedContexts.has(ctx)) {
+      preparedContexts.add(ctx);
+      await ctx
+        .exposeBinding("__jspRecord", (source, ev) => record({ ...ev, url: source.frame.url() }))
+        .catch((e) => console.log("exposeBinding:", String(e).slice(0, 200)));
+      await ctx.addInitScript(RECORDER).catch(() => {});
+      const hook = (p) =>
+        p.on("framenavigated", (f) => {
+          if (f === p.mainFrame()) record({ type: "navigate", url: f.url() });
+        });
+      ctx.pages().forEach(hook);
+      ctx.on("page", hook);
+    }
+    // Pages already open don't get init scripts — install it now.
+    for (const p of ctx.pages()) for (const f of p.frames()) await f.evaluate(RECORDER).catch(() => {});
+  }
+}
+
 function send(res, status, body) {
   res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify(body));
@@ -117,6 +201,17 @@ const server = http.createServer(async (req, res) => {
       }
       await hit.page.keyboard.insertText(text);
       return send(res, 200, { ok: true, host });
+    }
+    if (req.method === "POST" && req.url === "/record/start") {
+      await prepareRecording();
+      recording = { events: [] };
+      const ps = await pages();
+      return send(res, 200, { ok: true, url: ps.length ? ps[ps.length - 1].url() : null });
+    }
+    if (req.method === "POST" && req.url === "/record/stop") {
+      const events = recording ? recording.events : [];
+      recording = null;
+      return send(res, 200, { ok: true, events });
     }
     if (req.method === "POST" && req.url === "/reset") {
       const ps = await pages();

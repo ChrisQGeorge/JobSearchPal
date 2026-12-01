@@ -16,9 +16,15 @@ How a run works
   * Secrets never reach the model: `type_credential` decrypts here and the
     browser's vault helper types the value into the focused field — and
     refuses unless that field's page is on the credential's own domain.
-  * Sites are learnable: before acting the agent gets the stored skill for
-    the posting's site; before finishing it rewrites the skill with what it
-    learned (login flow, form layout, quirks). Users can edit skills.
+  * Sites are learnable — from the user: when a site gives the agent
+    trouble it asks the user to step in on the live browser
+    (ask_user(in_browser=true)). While it waits, the browser records what
+    the user does (clicks / choices / navigations, never typed values);
+    the user's explanation + those actions go back to the agent and are
+    stored as an intervention. Skills are written ONLY for sites with an
+    intervention — by the agent (save_site_skill refuses other sites), or
+    server-side from the intervention if the agent didn't. Before acting on
+    a site the agent gets its skill. Users can edit skills.
   * Anything the agent can't know it asks the user (the run pauses in
     `awaiting_user`); answers can be remembered in the answer bank.
   * Final submit needs the user's approval unless the run was started with
@@ -87,7 +93,7 @@ Apply here: {apply_url}
 FILES TO UPLOAD (absolute paths — pass them to browser_file_upload exactly)
 {files_block}
 
-WHAT YOU KNOW ABOUT THIS SITE (learned on earlier runs — follow it, it saves you time)
+WHAT YOU KNOW ABOUT THIS SITE (written after the user had to help on an earlier run — follow it)
 {skills_block}
 
 STORED LOGINS AVAILABLE
@@ -104,11 +110,11 @@ HOW TO WORK
 5. Fill every field truthfully. For a question you can't answer from the materials, call mcp__jsp__recall_answers; if still unknown and the field is required, ask the user. Optional fields you have no information for: leave blank.
 6. Voluntary demographic / EEO / veteran / disability questions: choose the "decline / prefer not to say" option unless the answer bank has an answer for that exact question.
 7. Upload the resume (and cover letter where there's a slot) with browser_file_upload using the paths above. Paste the cover letter text into text boxes that ask for one.
-8. CAPTCHAs, "verify you're human", email/SMS codes you can't get: ask the user to handle it in the live view (ask_user), then continue.
+8. When the site gives you trouble — a CAPTCHA or "verify you're human", an email/SMS code you can't get, a widget you can't operate, a page you can't get past after a few honest tries — call mcp__jsp__ask_user(question, in_browser=true) describing exactly what's wrong. The user steps in on the live browser; while they do, their clicks and choices are recorded. You get back their explanation plus the actions they took — learn from both and carry on from where they left the page (take a fresh snapshot first).
 9. {submit_policy}
 10. After submitting, confirm the confirmation page/message, then call mcp__jsp__finish(status="submitted", summary, confirmation).
 11. If you are stuck — the same step failing 3 times, a dead end, the posting closed — don't loop: ask the user or call finish(status="failed", summary) explaining exactly where and why.
-12. BEFORE calling finish (any status), call mcp__jsp__save_site_skill for each site you worked on (the domain shown in the address bar, e.g. "myworkdayjobs.com", "greenhouse.io", "linkedin.com"). Write a concise, reusable playbook: how to reach the form, how login works, the order of pages/sections, tricky widgets and how to operate them, what failed and what worked. Merge with the existing skill — keep what is still true. Never include personal data, answers or credentials in a skill.
+12. Site skills are ONLY for sites that gave you trouble. If (and only if) the user had to step in on a site during this run, call mcp__jsp__save_site_skill for that site before finishing: turn the user's explanation and the actions they took into a concise, reusable playbook — what the problem was, how to recognise it, and exactly how to get past it next time — merged with any existing skill for the site (keep what is still true). Never include personal data, typed values, answers or credentials. Don't write skills for sites that went smoothly.
 13. Use mcp__jsp__report_progress at milestones (logged in, page N of M, uploaded resume, ready to submit) so the user can follow along.
 """
 
@@ -422,9 +428,64 @@ async def add_step(run_id: int, kind: str, payload: dict) -> None:
 _CANCELLED: set[int] = set()
 
 
-async def wait_for_user(run_id: int, question: str, kind: str, label: str) -> str:
+def summarize_actions(events: list[dict], limit: int = 80) -> list[str]:
+    """Recorded browser events → readable lines ("chose 'United States' in
+    'Country'"). Typed values are never recorded, only that a field was
+    filled."""
+    lines: list[str] = []
+    for ev in events or []:
+        el = ev.get("el") or {}
+        what = el.get("label") or el.get("text") or el.get("id") or el.get("role") or el.get("tag") or "element"
+        kind = el.get("role") or el.get("tag") or "element"
+        t = ev.get("type")
+        if t == "navigate":
+            u = urlparse(str(ev.get("url") or ""))
+            if u.scheme in ("http", "https"):
+                line = f"went to {u.netloc}{u.path[:80]}"
+            else:
+                continue
+        elif t == "click":
+            line = f"clicked {kind} '{what}'"
+        elif t == "change":
+            if "chosen" in el:
+                line = f"chose '{el.get('chosen')}' in '{what}'"
+            elif "checked" in el:
+                line = f"{'checked' if el.get('checked') else 'unchecked'} '{what}'"
+            elif "files" in el:
+                line = f"attached {el.get('files')} file(s) in '{what}'"
+            else:
+                line = f"filled in '{what}'"
+        elif t == "submit":
+            line = f"submitted the form ('{what}')"
+        else:
+            continue
+        if not lines or lines[-1] != line:
+            lines.append(line)
+    return lines[:limit]
+
+
+def _intervention_domain(events: list[dict], fallback_url: Optional[str]) -> Optional[str]:
+    counts: dict[str, int] = {}
+    for ev in events or []:
+        u = ev.get("url")
+        if isinstance(u, str) and u.startswith("http"):
+            k = site_key(u)
+            counts[k] = counts.get(k, 0) + 1
+    if counts:
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+    if fallback_url and str(fallback_url).startswith("http"):
+        return site_key(fallback_url)
+    return None
+
+
+async def wait_for_user(
+    run_id: int, question: str, kind: str, label: str, in_browser: bool = False
+) -> str:
     """Park the run in awaiting_user with `question` and block until the user
-    answers (or cancels / the wait times out). Returns the tool reply."""
+    answers (or cancels / the wait times out). While waiting, record what the
+    user does in the browser; an answered question with browser actions (or
+    one flagged in_browser) is stored as an *intervention* on that site —
+    the only thing site skills are written from. Returns the tool reply."""
     async with _session_factory()() as db:
         run = await db.get(ApplyRun, run_id)
         run.state = "awaiting_user"
@@ -433,29 +494,76 @@ async def wait_for_user(run_id: int, question: str, kind: str, label: str) -> st
         run.user_answer = None
         res = dict(run.result or {})
         res["awaiting"] = kind
+        res["in_browser"] = bool(in_browser)
         run.result = res
         await db.commit()
-    await add_step(run_id, "ask_user", {"question": question, "kind": kind})
+    start_url = None
+    try:
+        start_url = (await browser_call("POST", "/record/start")).get("url")
+    except BrowserError as exc:
+        log.warning("auto-apply %d: couldn't start recording: %s", run_id, exc)
+    await add_step(run_id, "ask_user", {"question": question, "kind": kind, "in_browser": bool(in_browser)})
     _emit(run_id, label, {"kind": "text", "text": f"Waiting for you: {question[:300]}"})
+
+    async def stop_recording() -> list[dict]:
+        try:
+            return list((await browser_call("POST", "/record/stop")).get("events") or [])
+        except BrowserError:
+            return []
+
     deadline = time.monotonic() + ASK_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         await asyncio.sleep(2)
         async with _session_factory()() as db:
             run = await db.get(ApplyRun, run_id)
-            if run is None or run.state == "cancelled" or run_id in _CANCELLED:
-                return "The user cancelled this run. Stop immediately — make no more browser actions."
-            if run.user_answer is not None:
-                answer = run.user_answer
-                run.state = "running"
-                run.pending_question = None
-                res = dict(run.result or {})
-                res.pop("awaiting", None)
-                if kind == "approval":
-                    res["approved"] = answer.startswith("APPROVED")
-                run.result = res
-                await db.commit()
-                await add_step(run_id, "answer", {"answer": answer[:4000], "kind": kind})
-                return answer
+            cancelled = run is None or run.state == "cancelled" or run_id in _CANCELLED
+            answer = None if cancelled else run.user_answer
+        if cancelled:
+            await stop_recording()
+            return "The user cancelled this run. Stop immediately — make no more browser actions."
+        if answer is None:
+            continue
+        events = await stop_recording()
+        actions = summarize_actions(events)
+        intervention = None
+        if kind == "question" and (actions or in_browser):
+            intervention = {
+                "domain": _intervention_domain(events, start_url),
+                "problem": question[:2000],
+                "user_note": answer[:4000],
+                "actions": actions,
+                "at": now_utc().isoformat(timespec="seconds"),
+            }
+        async with _session_factory()() as db:
+            run = await db.get(ApplyRun, run_id)
+            run.state = "running"
+            run.pending_question = None
+            res = dict(run.result or {})
+            res.pop("awaiting", None)
+            res.pop("in_browser", None)
+            if kind == "approval":
+                res["approved"] = answer.startswith("APPROVED")
+            if intervention:
+                res["interventions"] = [*res.get("interventions", []), intervention]
+            run.result = res
+            await db.commit()
+        await add_step(run_id, "answer", {"answer": answer[:4000], "kind": kind})
+        if intervention:
+            await add_step(run_id, "intervention", {"domain": intervention["domain"], "actions": actions})
+        reply = answer
+        if actions:
+            reply += (
+                "\n\nWhat the user did in the browser while you waited (typed values are never recorded):\n- "
+                + "\n- ".join(actions)
+                + "\n\nThe page may have changed — take a fresh snapshot before continuing."
+            )
+        if intervention and intervention["domain"]:
+            reply += (
+                f"\n\nThe user had to step in on {intervention['domain']}: before you finish, call "
+                f"save_site_skill for {intervention['domain']} so this goes smoothly next time."
+            )
+        return reply
+    await stop_recording()
     async with _session_factory()() as db:
         run = await db.get(ApplyRun, run_id)
         if run is not None and run.state == "awaiting_user":
@@ -466,6 +574,67 @@ async def wait_for_user(run_id: int, question: str, kind: str, label: str) -> st
         f"No answer after {ASK_TIMEOUT_SECONDS // 60} minutes. Call finish(status=\"failed\") explaining "
         "what you were waiting for, so the user can resume later."
     )
+
+
+SKILL_FROM_INTERVENTION_PROMPT = """You maintain short, reusable playbooks that help a browser agent apply to jobs on one website.
+
+During an application on {domain}, the agent got stuck and the user stepped in.
+
+What the agent said the problem was:
+{problem}
+
+What the user said (their explanation of the problem / what they did):
+{user_note}
+
+What the user did in the browser (recorded; typed values are not recorded):
+{actions}
+
+Existing playbook for {domain} (may be empty):
+{existing}
+
+Write the updated playbook in markdown, at most ~40 lines: what the problem looks like (how to recognise it), and exactly how to get past it next time, as concrete steps. Merge with the existing playbook — keep what is still true, replace what this contradicts. Generic site behaviour only: no personal data, names, typed values, answers or credentials. Output ONLY the playbook markdown.
+"""
+
+
+async def write_skill_from_intervention(user_id: int, intervention: dict) -> Optional[str]:
+    """Server-side skill writer, used when the agent didn't write the skill
+    for a site the user had to help on. Returns the domain written, or None."""
+    from app.skills.prompt_registry import render_prompt
+    from app.skills.runner import run_claude_prompt
+
+    domain = intervention.get("domain")
+    if not domain:
+        return None
+    async with _session_factory()() as db:
+        s = (
+            await db.execute(select(SiteSkill).where(SiteSkill.user_id == user_id, SiteSkill.domain == domain))
+        ).scalar_one_or_none()
+        existing = s.content_md if s else ""
+    prompt = render_prompt("auto_apply_skill", dict(
+        domain=domain,
+        problem=intervention.get("problem") or "(not stated)",
+        user_note=intervention.get("user_note") or "(nothing)",
+        actions="\n".join(f"- {a}" for a in intervention.get("actions") or []) or "(no browser actions recorded)",
+        existing=existing or "(none)",
+    )).text
+    try:
+        out = await run_claude_prompt(prompt, action="auto_apply", timeout_seconds=180, output_format="json")
+    except Exception as exc:
+        log.warning("auto-apply: writing the skill for %s failed: %s", domain, exc)
+        return None
+    content = (out.result or "").strip()
+    if not content:
+        return None
+    async with _session_factory()() as db:
+        s = (
+            await db.execute(select(SiteSkill).where(SiteSkill.user_id == user_id, SiteSkill.domain == domain))
+        ).scalar_one_or_none()
+        if s is None:
+            db.add(SiteSkill(user_id=user_id, domain=domain, content_md=content[:30_000], updated_by="agent", runs_used=0))
+        else:
+            s.content_md, s.updated_by = content[:30_000], "agent"
+        await db.commit()
+    return domain
 
 
 # ---- Finishing --------------------------------------------------------------------
@@ -632,7 +801,29 @@ async def execute(run_id: int) -> None:
                 )[:4000]
             run.pending_question = None
             await db.commit()
+            res = dict(run.result or {})
+            user_id = run.user_id
+        else:
+            res, user_id = {}, None
     _CANCELLED.discard(run_id)
+
+    # Skills come only from interventions: any site the user had to help on
+    # that the agent didn't write a skill for gets one written here.
+    if user_id is not None:
+        saved = set(res.get("skills_saved") or [])
+        by_domain: dict[str, list[dict]] = {}
+        for iv in res.get("interventions") or []:
+            if iv.get("domain") and iv["domain"] not in saved:
+                by_domain.setdefault(iv["domain"], []).append(iv)
+        for domain, ivs in by_domain.items():
+            merged = {
+                "domain": domain,
+                "problem": "\n---\n".join(i.get("problem") or "" for i in ivs),
+                "user_note": "\n---\n".join(i.get("user_note") or "" for i in ivs),
+                "actions": [a for i in ivs for a in (i.get("actions") or [])][:120],
+            }
+            if await write_skill_from_intervention(user_id, merged):
+                await add_step(run_id, "progress", {"text": f"Wrote the site skill for {domain} from your intervention."})
 
 
 async def _fail(run_id: int, message: str) -> None:
