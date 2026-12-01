@@ -16,5 +16,10 @@ FROM caddy:2-alpine
 RUN apk add --no-cache openssl
 COPY entrypoint.sh /usr/local/bin/jsp-caddy-entrypoint.sh
 RUN chmod +x /usr/local/bin/jsp-caddy-entrypoint.sh
+# The Caddyfile is baked into the image (not bind-mounted): a single-file
+# bind mount keeps pointing at the old file after `git pull` replaces it,
+# and `compose up --build` wouldn't notice the change. Baked in, any edit
+# rebuilds the image and recreates the container.
+COPY Caddyfile /etc/caddy/Caddyfile
 ENTRYPOINT ["/usr/local/bin/jsp-caddy-entrypoint.sh"]
 CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

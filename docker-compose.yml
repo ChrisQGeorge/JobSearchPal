@@ -171,7 +171,7 @@ services:
     ports:
       - "${HTTPS_WEB_PORT:-443}:443"
     volumes:
-      - ./apps/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Caddyfile is baked into the image (apps/caddy/Dockerfile).
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
