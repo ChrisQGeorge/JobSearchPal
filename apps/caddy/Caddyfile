@@ -48,6 +48,12 @@ https://:443 {
 	handle_path /browser-view/* {
 		forward_auth api:8000 {
 			uri /api/v1/autoapply/view-auth
+			# The noVNC websocket request carries Upgrade headers; passed to
+			# the auth check they make uvicorn treat it as a websocket
+			# handshake (no such route → rejected → the live view can't
+			# connect). The check only needs the cookie.
+			header_up -Connection
+			header_up -Upgrade
 		}
 		reverse_proxy browser:6080 {
 			flush_interval -1
