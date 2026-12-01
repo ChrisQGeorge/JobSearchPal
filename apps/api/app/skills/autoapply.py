@@ -1,0 +1,703 @@
+"""Auto-apply: a real LLM agent applying to a tracked job in a real, visible
+Chrome.
+
+How a run works
+  * The agent is the Claude Code CLI on the model chosen for the
+    "auto_apply" action (Settings → Models), with exactly two MCP servers:
+      - `browser` — Playwright MCP inside the `browser` container, driving a
+        headed Google Chrome the user watches (and can take over) live on
+        the Auto Apply page via noVNC;
+      - `jsp`     — this API (/api/v1/autoapply/agent-mcp, per-run token):
+        application materials, stored-login typing, per-site skills, the
+        answer bank, progress reports, questions to the user, submit
+        approval and the final result.
+    Shell / file / web-fetch tools are disallowed — the browser is its only
+    way to act.
+  * Secrets never reach the model: `type_credential` decrypts here and the
+    browser's vault helper types the value into the focused field — and
+    refuses unless that field's page is on the credential's own domain.
+  * Sites are learnable: before acting the agent gets the stored skill for
+    the posting's site; before finishing it rewrites the skill with what it
+    learned (login flow, form layout, quirks). Users can edit skills.
+  * Anything the agent can't know it asks the user (the run pauses in
+    `awaiting_user`); answers can be remembered in the answer bank.
+  * Final submit needs the user's approval unless the run was started with
+    auto-submit on.
+
+One run at a time — there is one browser. The prompt is the registry key
+"auto_apply" (Settings → Prompts), so it is fully user-editable.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import struct
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import httpx
+from sqlalchemy import or_, select, update
+
+from app.models.autoapply import ApplyRun, ApplyRunStep, QuestionAnswer, SiteCredential, SiteSkill
+from app.models.jobs import ApplicationEvent, Organization, TrackedJob
+
+log = logging.getLogger(__name__)
+
+BROWSER_HOST = os.environ.get("BROWSER_HOST", "browser")
+BROWSER_KEY = os.environ.get("BROWSER_KEY", "")
+MCP_BROWSER_URL = f"http://{BROWSER_HOST}:8931/mcp"
+VAULT_URL = f"http://{BROWSER_HOST}:8932"
+AGENT_MCP_URL = os.environ.get("JSP_AGENT_MCP_URL", "http://127.0.0.1:8000/api/v1/autoapply/agent-mcp")
+APPLY_FILES = Path(os.environ.get("JSP_APPLY_FILES", "/apply-files"))
+
+RUN_TIMEOUT_SECONDS = 90 * 60
+ASK_TIMEOUT_SECONDS = 30 * 60
+TICK_SECONDS = 5
+LIVE_STATES = ("running", "awaiting_user")
+FINAL_STATES = ("submitted", "failed", "cancelled")
+SOURCE = "auto_apply"
+
+# Jobs in these statuses may be moved to `applied` when a run submits.
+PRE_APPLY = {
+    "to_review", "reviewed", "watching", "interested", "contacted_by_recruiter",
+    "awaiting_human", "in_progress", "not_interested", "archived",
+}
+
+_TWO_PART_SUFFIXES = {"co", "com", "org", "net", "gov", "ac", "edu"}
+
+AUTO_APPLY_PROMPT = """You are applying to a job for {applicant_name} in a real Google Chrome browser that they can watch live. You act ONLY through two tool sets:
+  - mcp__browser__* — the browser (navigate, snapshot, click, type, select, upload files, tabs, screenshots).
+  - mcp__jsp__*     — JobSearchPal: application materials, stored logins, site skills, the answer bank, progress, questions to the user, submit approval, and finishing the run.
+
+THE JOB
+{job_block}
+Apply here: {apply_url}
+
+FILES TO UPLOAD (absolute paths — pass them to browser_file_upload exactly)
+{files_block}
+
+WHAT YOU KNOW ABOUT THIS SITE (learned on earlier runs — follow it, it saves you time)
+{skills_block}
+
+STORED LOGINS AVAILABLE
+{credentials_block}
+
+INSTRUCTIONS FROM THE USER FOR THIS RUN
+{instructions_block}
+
+HOW TO WORK
+1. Call mcp__jsp__get_application_materials first. It has the applicant's contact details, work authorization, preferences, saved answers and the cover letter text. Use only facts from there (or from the user) — never invent employers, dates, degrees, numbers, links or answers.
+2. Open the apply URL. Read pages with browser_snapshot (cheaper and more precise than screenshots); take a screenshot only when the layout is unclear.
+3. Logins: if the site needs an account, call mcp__jsp__list_credentials for it. Click the username/email field, then call mcp__jsp__type_credential(credential_id, "username"); click the password field, then type_credential(credential_id, "password"); for a one-time code use "totp_code". You never see passwords — never type one yourself and never ask the user to tell you one. If there is no stored login, or creating an account is required, ask the user (mcp__jsp__ask_user).
+4. LinkedIn "Easy Apply" or external redirects: follow the posting to wherever the real application form is.
+5. Fill every field truthfully. For a question you can't answer from the materials, call mcp__jsp__recall_answers; if still unknown and the field is required, ask the user. Optional fields you have no information for: leave blank.
+6. Voluntary demographic / EEO / veteran / disability questions: choose the "decline / prefer not to say" option unless the answer bank has an answer for that exact question.
+7. Upload the resume (and cover letter where there's a slot) with browser_file_upload using the paths above. Paste the cover letter text into text boxes that ask for one.
+8. CAPTCHAs, "verify you're human", email/SMS codes you can't get: ask the user to handle it in the live view (ask_user), then continue.
+9. {submit_policy}
+10. After submitting, confirm the confirmation page/message, then call mcp__jsp__finish(status="submitted", summary, confirmation).
+11. If you are stuck — the same step failing 3 times, a dead end, the posting closed — don't loop: ask the user or call finish(status="failed", summary) explaining exactly where and why.
+12. BEFORE calling finish (any status), call mcp__jsp__save_site_skill for each site you worked on (the domain shown in the address bar, e.g. "myworkdayjobs.com", "greenhouse.io", "linkedin.com"). Write a concise, reusable playbook: how to reach the form, how login works, the order of pages/sections, tricky widgets and how to operate them, what failed and what worked. Merge with the existing skill — keep what is still true. Never include personal data, answers or credentials in a skill.
+13. Use mcp__jsp__report_progress at milestones (logged in, page N of M, uploaded resume, ready to submit) so the user can follow along.
+"""
+
+SUBMIT_AFTER_APPROVAL = (
+    "Before the final submit click, call mcp__jsp__request_submit_approval with a short summary of what "
+    "you entered. Only click the final submit button if it returns APPROVED; if it is rejected, apply "
+    "the user's note (or stop with finish(status=\"failed\") if they say so)."
+)
+SUBMIT_AUTOMATICALLY = (
+    "The user turned on auto-submit for this run: once every page is complete and checked, click the "
+    "final submit button yourself (no approval step)."
+)
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _session_factory():
+    from app.core.database import BgSessionLocal
+
+    return BgSessionLocal
+
+
+# ---- Domains ---------------------------------------------------------------
+
+def host_of(url_or_host: Optional[str]) -> str:
+    s = (url_or_host or "").strip().lower()
+    if "://" in s:
+        try:
+            s = urlparse(s).hostname or ""
+        except ValueError:
+            s = ""
+    s = s.split("/")[0].split(":")[0]
+    return s[4:] if s.startswith("www.") else s
+
+
+def site_key(url_or_host: Optional[str]) -> str:
+    """Skill key for a site: the registrable domain, so every Workday tenant
+    (acme.wd5.myworkdayjobs.com) shares the "myworkdayjobs.com" playbook."""
+    h = host_of(url_or_host)
+    parts = [p for p in h.split(".") if p]
+    if len(parts) <= 2:
+        return h
+    if len(parts[-1]) == 2 and parts[-2] in _TWO_PART_SUFFIXES:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def credential_matches(cred_domain: str, host: str) -> bool:
+    d = host_of(cred_domain)
+    h = host_of(host)
+    return bool(d) and (h == d or h.endswith("." + d))
+
+
+# ---- TOTP (RFC 6238) ---------------------------------------------------------
+
+def totp_now(seed_b32: str, at: Optional[float] = None, step: int = 30, digits: int = 6) -> str:
+    import base64
+
+    seed = re.sub(r"[\s-]", "", seed_b32).upper()
+    seed += "=" * (-len(seed) % 8)
+    key = base64.b32decode(seed)
+    counter = int((at if at is not None else time.time()) // step)
+    mac = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = mac[-1] & 0x0F
+    code = (struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+# ---- Browser container -----------------------------------------------------
+
+class BrowserError(RuntimeError):
+    pass
+
+
+async def browser_call(method: str, path: str, body: Optional[dict] = None, timeout: float = 20) -> dict:
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.request(
+                method, f"{VAULT_URL}{path}", json=body, headers={"x-browser-key": BROWSER_KEY}
+            )
+    except httpx.HTTPError as exc:
+        raise BrowserError(
+            f"The auto-apply browser isn't reachable at {VAULT_URL} ({type(exc).__name__}). "
+            "Is the `browser` container running? (docker compose up -d browser)"
+        ) from exc
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {"error": resp.text[:300]}
+    if resp.status_code >= 400:
+        raise BrowserError(str(data.get("error") or f"HTTP {resp.status_code}"))
+    return data
+
+
+# ---- Answer bank --------------------------------------------------------------
+
+def normalize_question(q: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (q or "").lower()).strip()
+
+
+def question_hash(q: str) -> str:
+    return hashlib.sha1(normalize_question(q).encode("utf-8")).hexdigest()
+
+
+async def remember_answer(db, user_id: int, question: str, answer: str, source: str) -> None:
+    question = (question or "").strip()[:2000]
+    answer = (answer or "").strip()
+    if not question or not answer:
+        return
+    h = question_hash(question)
+    row = (
+        await db.execute(select(QuestionAnswer).where(QuestionAnswer.user_id == user_id, QuestionAnswer.question_hash == h))
+    ).scalar_one_or_none()
+    if row is None:
+        db.add(QuestionAnswer(user_id=user_id, question_hash=h, question_text=question, answer=answer, source=source))
+    else:
+        row.answer, row.source, row.question_text = answer, source, question
+
+
+async def recall_answers(db, user_id: int, query: Optional[str]) -> list[dict]:
+    rows = (
+        await db.execute(
+            select(QuestionAnswer)
+            .where(QuestionAnswer.user_id == user_id)
+            .order_by(QuestionAnswer.updated_at.desc())
+            .limit(500)
+        )
+    ).scalars().all()
+    words = [w for w in normalize_question(query or "").split() if len(w) > 2]
+    if words:
+        scored = []
+        for r in rows:
+            nq = normalize_question(r.question_text)
+            hits = sum(1 for w in words if w in nq)
+            if hits:
+                scored.append((hits, r))
+        scored.sort(key=lambda x: -x[0])
+        rows = [r for _, r in scored[:25]]
+    else:
+        rows = rows[:100]
+    return [{"question": r.question_text, "answer": r.answer} for r in rows]
+
+
+# ---- Materials ------------------------------------------------------------------
+
+def _clean(v: Any) -> Any:
+    from decimal import Decimal
+
+    if isinstance(v, Decimal):
+        return float(v)
+    if hasattr(v, "isoformat"):
+        return v.isoformat()
+    return v
+
+
+def _pick(obj: Any, fields: tuple[str, ...]) -> dict:
+    if obj is None:
+        return {}
+    out = {}
+    for f in fields:
+        v = getattr(obj, f, None)
+        if v not in (None, "", [], {}):
+            out[f] = _clean(v)
+    return out
+
+
+async def build_materials(db, user_id: int, job: TrackedJob, files: dict[str, str]) -> dict:
+    """What the agent may put in forms. Demographics beyond names are left
+    out on purpose (the agent declines those questions unless the answer
+    bank says otherwise), as are visa dates."""
+    from app.models.outbox import OutboxConfig
+    from app.models.preferences import Demographics, JobPreferences, ResumeProfile, WorkAuthorization
+    from app.skills.outbox import latest_docs
+
+    async def one(model):
+        return (
+            await db.execute(select(model).where(model.user_id == user_id, model.deleted_at.is_(None)))
+        ).scalars().first()
+
+    profile = await one(ResumeProfile)
+    auth = await one(WorkAuthorization)
+    prefs = await one(JobPreferences)
+    demo = await one(Demographics)
+    company = None
+    if job.organization_id:
+        company = (
+            await db.execute(select(Organization.name).where(Organization.id == job.organization_id))
+        ).scalar_one_or_none()
+    docs = await latest_docs(db, user_id, [job.id])
+    cover = docs.get((job.id, "cover_letter"))
+    applicant = {}
+    cfg = await db.get(OutboxConfig, user_id)
+    if cfg is not None and isinstance((cfg.config or {}).get("applicant"), dict):
+        applicant = {k: v for k, v in cfg.config["applicant"].items() if k != "schema_version"}
+    return {
+        "job": {
+            "title": job.title,
+            "company": company,
+            "location": job.location,
+            "workplace": job.remote_policy,
+            "posting_url": job.source_url,
+            "description": (job.job_description or "")[:20_000] or None,
+        },
+        "contact": _pick(profile, (
+            "full_name", "headline", "email", "phone", "location", "linkedin_url",
+            "github_url", "portfolio_url", "website_url", "other_links",
+        )),
+        "names": _pick(demo, ("preferred_name", "legal_first_name", "legal_middle_name", "legal_last_name", "legal_suffix")),
+        "work_authorization": _pick(auth, (
+            "current_country", "current_location_city", "current_location_region", "citizenship_countries",
+            "work_authorization_status", "visa_type", "visa_sponsorship_required_now",
+            "visa_sponsorship_required_future", "relocation_countries_acceptable",
+            "security_clearance_level", "security_clearance_active",
+        )),
+        "preferences": _pick(prefs, (
+            "salary_currency", "salary_preferred_target", "salary_acceptable_min",
+            "willing_to_relocate", "relocation_notes", "preferred_locations",
+        )),
+        "standard_answers": applicant,
+        "files": files,
+        "cover_letter_text": (cover.content_md if cover else None),
+    }
+
+
+async def stage_files(db, user_id: int, job: TrackedJob, run_id: int) -> dict[str, str]:
+    """Render the job's newest resume / cover letter to PDFs in the volume the
+    browser container shares, so browser_file_upload can attach them."""
+    from app.api.v1.documents import _fn_token
+    from app.models.preferences import ResumeProfile
+    from app.skills.outbox import latest_docs, render_pdf
+
+    docs = await latest_docs(db, user_id, [job.id])
+    name = (
+        await db.execute(select(ResumeProfile.full_name).where(ResumeProfile.user_id == user_id))
+    ).scalars().first()
+    base = _fn_token(name) or "Applicant"
+    out_dir = APPLY_FILES / f"run-{run_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files: dict[str, str] = {}
+    for doc_type, label in (("resume", "Resume"), ("cover_letter", "Cover-Letter")):
+        d = docs.get((job.id, doc_type))
+        if d is None:
+            continue
+        pdf = await render_pdf(d.title or label, d.content_md)
+        path = out_dir / f"{base}_{label}.pdf"
+        await asyncio.to_thread(path.write_bytes, pdf)
+        os.chmod(path, 0o644)
+        files[doc_type] = str(path)
+    return files
+
+
+async def build_prompt(db, run: ApplyRun, job: TrackedJob, materials: dict) -> str:
+    from app.skills.prompt_registry import render_prompt
+
+    url = run.apply_url or job.source_url or ""
+    keys = {site_key(url)} if url else set()
+    skills = []
+    if keys:
+        rows = (
+            await db.execute(select(SiteSkill).where(SiteSkill.user_id == run.user_id, SiteSkill.domain.in_(keys)))
+        ).scalars().all()
+        for s in rows:
+            s.runs_used = (s.runs_used or 0) + 1
+            skills.append(f"--- {s.domain} ---\n{s.content_md.strip()}")
+    creds = (
+        await db.execute(
+            select(SiteCredential).where(SiteCredential.user_id == run.user_id, SiteCredential.deleted_at.is_(None))
+        )
+    ).scalars().all()
+    job_info = materials["job"]
+    files = materials["files"]
+    return render_prompt("auto_apply", dict(
+        applicant_name=(materials["contact"].get("full_name") or "the applicant"),
+        job_block="\n".join(
+            f"  {k}: {v}" for k, v in (
+                ("Title", job_info["title"]), ("Company", job_info["company"]),
+                ("Location", job_info["location"]), ("Workplace", job_info["workplace"]),
+            ) if v
+        ),
+        apply_url=url or "(none — find the posting from the job details)",
+        files_block="\n".join(f"  {k}: {v}" for k, v in files.items()) or "  (no documents generated for this job)",
+        skills_block="\n\n".join(skills) or "  (nothing yet — you'll write the first skill for this site)",
+        credentials_block="\n".join(
+            f"  #{c.id} {c.domain} — {c.label}" + (f" (user: {c.username})" if c.username else "")
+            for c in creds
+        ) or "  (none stored)",
+        instructions_block=(run.instructions or "").strip() or "  (none)",
+        submit_policy=SUBMIT_AUTOMATICALLY if run.auto_submit else SUBMIT_AFTER_APPROVAL,
+    )).text
+
+
+# ---- Steps / bus -------------------------------------------------------------------
+
+def _emit(run_id: int, label: str, ev: dict) -> None:
+    from app.skills.queue_bus import publish
+
+    publish({**ev, "source": SOURCE, "item_id": f"apply:{run_id}", "label": label,
+             "t": now_utc().isoformat(timespec="seconds")})
+
+
+async def add_step(run_id: int, kind: str, payload: dict) -> None:
+    async with _session_factory()() as db:
+        db.add(ApplyRunStep(run_id=run_id, kind=kind, payload=payload))
+        await db.commit()
+
+
+# ---- Pausing for the user ---------------------------------------------------------
+
+_CANCELLED: set[int] = set()
+
+
+async def wait_for_user(run_id: int, question: str, kind: str, label: str) -> str:
+    """Park the run in awaiting_user with `question` and block until the user
+    answers (or cancels / the wait times out). Returns the tool reply."""
+    async with _session_factory()() as db:
+        run = await db.get(ApplyRun, run_id)
+        run.state = "awaiting_user"
+        run.pending_question = question[:4000]
+        run.pending_question_hash = question_hash(question)
+        run.user_answer = None
+        res = dict(run.result or {})
+        res["awaiting"] = kind
+        run.result = res
+        await db.commit()
+    await add_step(run_id, "ask_user", {"question": question, "kind": kind})
+    _emit(run_id, label, {"kind": "text", "text": f"Waiting for you: {question[:300]}"})
+    deadline = time.monotonic() + ASK_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        async with _session_factory()() as db:
+            run = await db.get(ApplyRun, run_id)
+            if run is None or run.state == "cancelled" or run_id in _CANCELLED:
+                return "The user cancelled this run. Stop immediately — make no more browser actions."
+            if run.user_answer is not None:
+                answer = run.user_answer
+                run.state = "running"
+                run.pending_question = None
+                res = dict(run.result or {})
+                res.pop("awaiting", None)
+                if kind == "approval":
+                    res["approved"] = answer.startswith("APPROVED")
+                run.result = res
+                await db.commit()
+                await add_step(run_id, "answer", {"answer": answer[:4000], "kind": kind})
+                return answer
+    async with _session_factory()() as db:
+        run = await db.get(ApplyRun, run_id)
+        if run is not None and run.state == "awaiting_user":
+            run.state = "running"
+            run.pending_question = None
+            await db.commit()
+    return (
+        f"No answer after {ASK_TIMEOUT_SECONDS // 60} minutes. Call finish(status=\"failed\") explaining "
+        "what you were waiting for, so the user can resume later."
+    )
+
+
+# ---- Finishing --------------------------------------------------------------------
+
+async def finish_run(run_id: int, status: str, summary: str, confirmation: Optional[str]) -> str:
+    async with _session_factory()() as db:
+        run = await db.get(ApplyRun, run_id)
+        if run is None:
+            return "Unknown run."
+        if status == "submitted" and not (run.auto_submit or (run.result or {}).get("approved")):
+            return (
+                "Not recorded: the user hasn't approved submitting. Call request_submit_approval first "
+                "(or finish with status=\"failed\" if you didn't submit)."
+            )
+        run.state = "submitted" if status == "submitted" else "failed"
+        run.finished_at = now_utc()
+        res = dict(run.result or {})
+        res.update(summary=(summary or "")[:4000], confirmation=(confirmation or "")[:500] or None)
+        run.result = res
+        if status != "submitted":
+            run.error_message = (summary or "")[:4000]
+        job = await db.get(TrackedJob, run.tracked_job_id)
+        if status == "submitted" and job is not None:
+            prev = job.status
+            if prev in PRE_APPLY:
+                job.status = "applied"
+                if job.date_applied is None:
+                    job.date_applied = now_utc().date()
+            db.add(ApplicationEvent(
+                tracked_job_id=job.id,
+                event_type="status_change" if prev != job.status else "note",
+                event_date=now_utc(),
+                details_md=" — ".join(filter(None, [
+                    "Applied by the auto-apply agent",
+                    f"moved from `{prev}` to `{job.status}`" if prev != job.status else None,
+                    f"confirmation: {confirmation}" if confirmation else None,
+                ])),
+            ))
+        await db.commit()
+    await add_step(run_id, "finish", {"status": status, "summary": summary, "confirmation": confirmation})
+    return f"Recorded: {status}. You're done — stop now."
+
+
+# ---- The run itself ---------------------------------------------------------------
+
+_DISALLOWED = "Bash,Write,Edit,MultiEdit,NotebookEdit,Read,Glob,Grep,LS,WebFetch,WebSearch,Task,TodoWrite"
+
+
+def _compact(inp: dict) -> dict:
+    return {
+        k: (str(v)[:300] + "…") if isinstance(v, str) and len(str(v)) > 300 else v
+        for k, v in (inp or {}).items()
+    }
+
+
+async def execute(run_id: int) -> None:
+    from app.skills.model_settings import get_model_for
+    from app.skills.runner import stream_claude_prompt
+
+    Session = _session_factory()
+    token = secrets.token_urlsafe(32)
+    async with Session() as db:
+        run = await db.get(ApplyRun, run_id)
+        if run is None or run.state != "queued":
+            return
+        job = await db.get(TrackedJob, run.tracked_job_id)
+        if job is None:
+            run.state, run.error_message, run.finished_at = "failed", "The job was deleted.", now_utc()
+            await db.commit()
+            return
+        run.state, run.started_at = "running", now_utc()
+        run.model = get_model_for("auto_apply") or None
+        run.agent_token_hash = hashlib.sha256(token.encode()).hexdigest()
+        run.result = {}
+        await db.commit()
+        label = f"Auto-apply: {job.title}"[:200]
+        try:
+            files = await stage_files(db, run.user_id, job, run_id)
+            materials = await build_materials(db, run.user_id, job, files)
+            prompt = await build_prompt(db, run, job, materials)
+            await db.commit()
+        except Exception as exc:
+            log.exception("auto-apply %d: preparing the run failed", run_id)
+            run.state, run.finished_at = "failed", now_utc()
+            run.error_message = f"Preparing the run failed: {type(exc).__name__}: {exc}"[:4000]
+            run.agent_token_hash = None
+            await db.commit()
+            return
+
+    _emit(run_id, label, {"kind": "start"})
+    try:
+        await browser_call("POST", "/reset")
+    except BrowserError as exc:
+        await _fail(run_id, str(exc))
+        _emit(run_id, label, {"kind": "error", "text": str(exc)})
+        return
+
+    cfg_path = Path(tempfile.gettempdir()) / f"jsp-autoapply-{run_id}.json"
+    cfg_path.write_text(json.dumps({"mcpServers": {
+        "browser": {"type": "http", "url": MCP_BROWSER_URL},
+        "jsp": {"type": "http", "url": AGENT_MCP_URL, "headers": {"Authorization": f"Bearer {token}"}},
+    }}), "utf-8")
+    os.chmod(cfg_path, 0o600)
+    work_dir = Path(tempfile.gettempdir()) / f"jsp-autoapply-{run_id}"
+    work_dir.mkdir(exist_ok=True)
+
+    cost = None
+    last_error = None
+    try:
+        async for ev in stream_claude_prompt(
+            prompt,
+            action="auto_apply",
+            allowed_tools=["mcp__browser", "mcp__jsp"],
+            extra_args=["--mcp-config", str(cfg_path), "--strict-mcp-config", "--disallowedTools", _DISALLOWED],
+            extra_env={"MCP_TOOL_TIMEOUT": str((ASK_TIMEOUT_SECONDS + 120) * 1000), "MCP_TIMEOUT": "60000"},
+            timeout_seconds=RUN_TIMEOUT_SECONDS,
+            cwd=str(work_dir),
+        ):
+            if run_id in _CANCELLED:
+                break
+            t = ev.get("type")
+            if t == "assistant":
+                for block in (ev.get("message") or {}).get("content") or []:
+                    bt = (block or {}).get("type")
+                    if bt == "text" and (block.get("text") or "").strip():
+                        txt = block["text"]
+                        await add_step(run_id, "note", {"text": txt[:4000]})
+                        _emit(run_id, label, {"kind": "text", "text": txt})
+                    elif bt == "tool_use":
+                        name = block.get("name") or ""
+                        inp = _compact(block.get("input") or {})
+                        await add_step(run_id, "tool", {"tool": name, "input": inp})
+                        _emit(run_id, label, {"kind": "tool_use", "tool": name, "input": inp})
+            elif t == "result":
+                cost = ev.get("total_cost_usd") or ev.get("cost_usd")
+                _emit(run_id, label, {"kind": "result", "cost_usd": cost,
+                                      "duration_ms": ev.get("duration_ms"), "num_turns": ev.get("num_turns")})
+            elif t == "error":
+                last_error = str(ev.get("message") or "error")[:2000]
+                await add_step(run_id, "error", {"text": last_error})
+                _emit(run_id, label, {"kind": "error", "text": last_error})
+    except Exception as exc:  # pragma: no cover — keep the loop alive
+        last_error = f"{type(exc).__name__}: {exc}"[:2000]
+        log.exception("auto-apply %d crashed", run_id)
+    finally:
+        cfg_path.unlink(missing_ok=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    async with Session() as db:
+        run = await db.get(ApplyRun, run_id)
+        if run is not None:
+            if cost is not None:
+                run.cost_usd = cost
+            run.agent_token_hash = None
+            if run_id in _CANCELLED or run.state == "cancelled":
+                run.state = "cancelled"
+                run.finished_at = run.finished_at or now_utc()
+            elif run.state in LIVE_STATES:
+                run.state = "failed"
+                run.finished_at = now_utc()
+                run.error_message = (
+                    "The agent stopped without reporting a result."
+                    + (f" Last error: {last_error}" if last_error else "")
+                )[:4000]
+            run.pending_question = None
+            await db.commit()
+    _CANCELLED.discard(run_id)
+
+
+async def _fail(run_id: int, message: str) -> None:
+    async with _session_factory()() as db:
+        run = await db.get(ApplyRun, run_id)
+        if run is not None:
+            run.state, run.finished_at = "failed", now_utc()
+            run.error_message = message[:4000]
+            run.agent_token_hash = None
+            await db.commit()
+
+
+def cancel(run_id: int) -> None:
+    _CANCELLED.add(run_id)
+
+
+async def run_forever() -> None:
+    """One run at a time (one browser). Runs left live by a restart are
+    marked failed — their agent process is gone."""
+    log.info("Auto-apply runner starting")
+    try:
+        async with _session_factory()() as db:
+            await db.execute(
+                update(ApplyRun)
+                .where(ApplyRun.state.in_(LIVE_STATES))
+                .values(state="failed", error_message="Interrupted by an app restart.",
+                        finished_at=now_utc(), agent_token_hash=None)
+            )
+            await db.commit()
+    except Exception:
+        log.exception("auto-apply: startup cleanup failed")
+    while True:
+        try:
+            async with _session_factory()() as db:
+                busy = (await db.execute(select(ApplyRun.id).where(ApplyRun.state.in_(LIVE_STATES)).limit(1))).first()
+                nxt = None if busy else (
+                    await db.execute(
+                        select(ApplyRun.id).where(ApplyRun.state == "queued").order_by(ApplyRun.id).limit(1)
+                    )
+                ).scalar_one_or_none()
+            if nxt is not None:
+                await execute(nxt)
+                continue
+        except Exception:
+            log.exception("auto-apply runner tick crashed; continuing")
+        await asyncio.sleep(TICK_SECONDS)
+
+
+async def run_for_token(db, token: str) -> Optional[ApplyRun]:
+    if not token:
+        return None
+    h = hashlib.sha256(token.encode()).hexdigest()
+    return (
+        await db.execute(
+            select(ApplyRun).where(ApplyRun.agent_token_hash == h, ApplyRun.state.in_(LIVE_STATES))
+        )
+    ).scalar_one_or_none()
+
+
+async def credentials_for(db, user_id: int, host: Optional[str]) -> list[SiteCredential]:
+    rows = (
+        await db.execute(
+            select(SiteCredential).where(SiteCredential.user_id == user_id, SiteCredential.deleted_at.is_(None))
+        )
+    ).scalars().all()
+    if host:
+        rows = [r for r in rows if credential_matches(r.domain, host) or credential_matches(host, r.domain)]
+    return list(rows)

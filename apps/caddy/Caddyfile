@@ -41,6 +41,19 @@ https://:443 {
 		reverse_proxy api:8000
 	}
 
+	# Live view of the auto-apply browser (noVNC + its websocket). It can
+	# see and drive a Chrome that's logged in to your accounts, so every
+	# request — page, assets and the websocket upgrade — must carry a valid
+	# app session: forward_auth asks the API before proxying.
+	handle_path /browser-view/* {
+		forward_auth api:8000 {
+			uri /api/v1/autoapply/view-auth
+		}
+		reverse_proxy browser:6080 {
+			flush_interval -1
+		}
+	}
+
 	handle {
 		# Larger upload cap for resume / cover-letter ingest.
 		request_body {

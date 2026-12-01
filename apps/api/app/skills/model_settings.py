@@ -44,6 +44,7 @@ ACTIONS: tuple[tuple[str, str], ...] = (
     ("interview_prep", "Interview prep doc"),
     ("interview_retro", "Interview retro"),
     ("autofill", "Application autofill"),
+    ("auto_apply", "Auto-apply (browser agent — needs a strong model)"),
     ("strategy", "Strategy briefing"),
 )
 _VALID_KEYS = frozenset(k for k, _ in ACTIONS)

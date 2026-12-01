@@ -1,0 +1,652 @@
+"""Auto-apply API (logic: app/skills/autoapply.py).
+
+User endpoints
+  POST   /autoapply/jobs/{job_id}/runs     — {instructions?, auto_submit?}: queue a run
+  GET    /autoapply/runs                   — recent runs
+  GET    /autoapply/runs/{id}              — one run + its steps
+  POST   /autoapply/runs/{id}/answer       — {answer, remember?}: reply to the agent's question
+  POST   /autoapply/runs/{id}/approve      — {approved, note?}: final-submit approval
+  POST   /autoapply/runs/{id}/cancel
+  GET    /autoapply/browser                — is the browser up, which tabs are open
+  POST   /autoapply/browser/reset          — close tabs (only when no run is live)
+  GET/POST/PUT/DELETE /autoapply/credentials[/{id}] — site logins (secrets write-only)
+  GET/PUT/DELETE      /autoapply/skills[/{domain|id}] — learned site skills
+  GET/POST/PUT/DELETE /autoapply/answers[/{id}]       — the answer bank
+  GET    /autoapply/view-auth              — Caddy forward_auth for /browser-view/
+
+Agent endpoint
+  POST   /autoapply/agent-mcp              — MCP JSON-RPC for the running agent,
+                                             authenticated by its per-run token
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.v1.mcp import SUPPORTED_PROTOCOLS, _obj, _rpc_error, _rpc_result, _tool_text
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.core.security import decode_access_token, decrypt_secret, encrypt_secret
+from app.models.autoapply import ApplyRun, ApplyRunStep, QuestionAnswer, SiteCredential, SiteSkill
+from app.models.jobs import Organization, TrackedJob
+from app.models.user import User
+from app.skills import autoapply as aa
+
+router = APIRouter(prefix="/autoapply", tags=["autoapply"])
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ---- Live view auth ------------------------------------------------------------
+
+@router.get("/view-auth")
+async def view_auth(request: Request) -> Response:
+    """Caddy forward_auth for the noVNC live view: a normal browser session
+    cookie only (agent / companion bearer tokens carry a `purpose` claim
+    and don't get to watch or drive the browser)."""
+    token = request.cookies.get(settings.COOKIE_NAME)
+    payload = decode_access_token(token) if token else None
+    if not payload or "sub" not in payload or payload.get("purpose"):
+        return Response(status_code=401)
+    return Response(status_code=204)
+
+
+# ---- Runs --------------------------------------------------------------------------
+
+class StartIn(BaseModel):
+    instructions: Optional[str] = Field(default=None, max_length=4000)
+    auto_submit: bool = False
+
+
+def _run_out(r: ApplyRun, title: Optional[str] = None, company: Optional[str] = None) -> dict:
+    res = r.result or {}
+    return {
+        "id": r.id,
+        "job_id": r.tracked_job_id,
+        "job_title": title,
+        "company": company,
+        "state": r.state,
+        "apply_url": r.apply_url,
+        "instructions": r.instructions,
+        "auto_submit": bool(r.auto_submit),
+        "model": r.model,
+        "pending_question": r.pending_question,
+        "awaiting": res.get("awaiting"),
+        "approved": res.get("approved"),
+        "summary": res.get("summary"),
+        "confirmation": res.get("confirmation"),
+        "error": r.error_message,
+        "cost_usd": float(r.cost_usd) if r.cost_usd is not None else None,
+        "created_at": r.created_at,
+        "started_at": r.started_at,
+        "finished_at": r.finished_at,
+    }
+
+
+async def _owned_run(db: AsyncSession, user_id: int, run_id: int) -> ApplyRun:
+    r = await db.get(ApplyRun, run_id)
+    if r is None or r.user_id != user_id:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return r
+
+
+@router.post("/jobs/{job_id:int}/runs")
+async def start_run(
+    job_id: int, payload: StartIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    from app.skills.outbox import apply_info, is_linkedin
+
+    job = await db.get(TrackedJob, job_id)
+    if job is None or job.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    live = (
+        await db.execute(
+            select(ApplyRun.id).where(
+                ApplyRun.tracked_job_id == job_id, ApplyRun.state.in_(("queued", *aa.LIVE_STATES))
+            )
+        )
+    ).first()
+    if live:
+        raise HTTPException(status_code=409, detail="This job already has an auto-apply run queued or running.")
+    url = job.source_url
+    if is_linkedin(job):
+        # Go straight to the company's own form when LinkedIn knows it.
+        info = (await apply_info(db, user.id, [job.id])).get(job.id) or {}
+        url = info.get("apply_link") or url
+    if not url:
+        raise HTTPException(status_code=409, detail="The job has no posting / apply URL.")
+    run = ApplyRun(
+        user_id=user.id, tracked_job_id=job.id, tier="agent", state="queued",
+        apply_url=url[:2048], instructions=(payload.instructions or "").strip() or None,
+        auto_submit=payload.auto_submit, result={},
+    )
+    db.add(run)
+    await db.commit()
+    await db.refresh(run)
+    return _run_out(run, job.title)
+
+
+@router.get("/runs")
+async def list_runs(
+    limit: int = 50, job_id: Optional[int] = None,
+    db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
+) -> list[dict]:
+    stmt = (
+        select(ApplyRun, TrackedJob.title, Organization.name)
+        .join(TrackedJob, TrackedJob.id == ApplyRun.tracked_job_id)
+        .outerjoin(Organization, Organization.id == TrackedJob.organization_id)
+        .where(ApplyRun.user_id == user.id)
+        .order_by(ApplyRun.id.desc())
+        .limit(max(1, min(limit, 200)))
+    )
+    if job_id is not None:
+        stmt = stmt.where(ApplyRun.tracked_job_id == job_id)
+    return [_run_out(r, t, c) for r, t, c in (await db.execute(stmt)).all()]
+
+
+@router.get("/runs/{run_id:int}")
+async def get_run(
+    run_id: int, after_step: int = 0,
+    db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
+) -> dict:
+    r = await _owned_run(db, user.id, run_id)
+    job = await db.get(TrackedJob, r.tracked_job_id)
+    steps = (
+        await db.execute(
+            select(ApplyRunStep)
+            .where(ApplyRunStep.run_id == run_id, ApplyRunStep.id > after_step)
+            .order_by(ApplyRunStep.id)
+            .limit(500)
+        )
+    ).scalars().all()
+    out = _run_out(r, job.title if job else None)
+    out["steps"] = [{"id": s.id, "ts": s.ts, "kind": s.kind, "payload": s.payload} for s in steps]
+    return out
+
+
+class AnswerIn(BaseModel):
+    answer: str = Field(min_length=1, max_length=8000)
+    remember: bool = False
+
+
+@router.post("/runs/{run_id:int}/answer")
+async def answer_run(
+    run_id: int, payload: AnswerIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    r = await _owned_run(db, user.id, run_id)
+    if r.state != "awaiting_user" or (r.result or {}).get("awaiting") == "approval":
+        raise HTTPException(status_code=409, detail="The agent isn't waiting for an answer.")
+    r.user_answer = payload.answer.strip()
+    if payload.remember and r.pending_question:
+        await aa.remember_answer(db, user.id, r.pending_question, r.user_answer, "user")
+    await db.commit()
+    return _run_out(r)
+
+
+class ApproveIn(BaseModel):
+    approved: bool
+    note: Optional[str] = Field(default=None, max_length=4000)
+
+
+@router.post("/runs/{run_id:int}/approve")
+async def approve_run(
+    run_id: int, payload: ApproveIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    r = await _owned_run(db, user.id, run_id)
+    if r.state != "awaiting_user" or (r.result or {}).get("awaiting") != "approval":
+        raise HTTPException(status_code=409, detail="The agent isn't asking to submit.")
+    note = (payload.note or "").strip()
+    r.user_answer = ("APPROVED" if payload.approved else "REJECTED") + (f": {note}" if note else "")
+    await db.commit()
+    return _run_out(r)
+
+
+@router.post("/runs/{run_id:int}/cancel")
+async def cancel_run(run_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    r = await _owned_run(db, user.id, run_id)
+    if r.state in aa.FINAL_STATES:
+        return _run_out(r)
+    was_live = r.state in aa.LIVE_STATES
+    r.state = "cancelled"
+    r.finished_at = _now()
+    r.pending_question = None
+    await db.commit()
+    if was_live:
+        aa.cancel(run_id)
+    return _run_out(r)
+
+
+# ---- Browser -----------------------------------------------------------------------
+
+@router.get("/browser")
+async def browser_status(db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)) -> dict:
+    await db.commit()  # nothing to hold across the HTTP call
+    try:
+        return {"reachable": True, **await aa.browser_call("GET", "/health", timeout=8)}
+    except aa.BrowserError as exc:
+        return {"reachable": False, "error": str(exc)}
+
+
+@router.post("/browser/reset")
+async def browser_reset(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    live = (await db.execute(select(ApplyRun.id).where(ApplyRun.state.in_(aa.LIVE_STATES)).limit(1))).first()
+    if live:
+        raise HTTPException(status_code=409, detail="A run is using the browser — cancel it first.")
+    await db.commit()
+    try:
+        await aa.browser_call("POST", "/reset")
+    except aa.BrowserError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"ok": True}
+
+
+# ---- Credentials (secrets are write-only) -----------------------------------------
+
+class CredentialIn(BaseModel):
+    domain: str = Field(min_length=3, max_length=255)
+    label: str = Field(min_length=1, max_length=255)
+    username: Optional[str] = Field(default=None, max_length=255)
+    password: Optional[str] = Field(default=None, max_length=1000)
+    totp_secret: Optional[str] = Field(default=None, max_length=200)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    clear_password: bool = False
+    clear_totp: bool = False
+
+
+def _cred_out(c: SiteCredential) -> dict:
+    return {
+        "id": c.id, "domain": c.domain, "label": c.label, "username": c.username,
+        "has_password": bool(c.encrypted_password), "has_totp": bool(c.encrypted_totp),
+        "notes": c.notes, "last_used_at": c.last_used_at, "updated_at": c.updated_at,
+    }
+
+
+def _apply_cred(c: SiteCredential, p: CredentialIn) -> None:
+    domain = aa.host_of(p.domain)
+    if "." not in domain:
+        raise HTTPException(status_code=422, detail="Domain must look like linkedin.com or acme.wd5.myworkdayjobs.com.")
+    c.domain, c.label = domain, p.label.strip()
+    c.username = (p.username or "").strip() or None
+    c.notes = (p.notes or "").strip() or None
+    if p.password:
+        c.encrypted_password = encrypt_secret(p.password)
+    elif p.clear_password:
+        c.encrypted_password = None
+    if p.totp_secret and p.totp_secret.strip():
+        try:
+            aa.totp_now(p.totp_secret)
+        except Exception:
+            raise HTTPException(status_code=422, detail="That authenticator secret isn't valid base32.")
+        c.encrypted_totp = encrypt_secret(p.totp_secret.strip())
+    elif p.clear_totp:
+        c.encrypted_totp = None
+
+
+@router.get("/credentials")
+async def list_credentials(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> list[dict]:
+    rows = (
+        await db.execute(
+            select(SiteCredential)
+            .where(SiteCredential.user_id == user.id, SiteCredential.deleted_at.is_(None))
+            .order_by(SiteCredential.domain, SiteCredential.label)
+        )
+    ).scalars().all()
+    return [_cred_out(c) for c in rows]
+
+
+@router.post("/credentials", status_code=201)
+async def create_credential(
+    payload: CredentialIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    c = SiteCredential(user_id=user.id, domain="", label="")
+    _apply_cred(c, payload)
+    db.add(c)
+    await db.commit()
+    await db.refresh(c)
+    return _cred_out(c)
+
+
+async def _owned_cred(db: AsyncSession, user_id: int, cred_id: int) -> SiteCredential:
+    c = await db.get(SiteCredential, cred_id)
+    if c is None or c.user_id != user_id or c.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="Credential not found.")
+    return c
+
+
+@router.put("/credentials/{cred_id:int}")
+async def update_credential(
+    cred_id: int, payload: CredentialIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    c = await _owned_cred(db, user.id, cred_id)
+    _apply_cred(c, payload)
+    await db.commit()
+    await db.refresh(c)
+    return _cred_out(c)
+
+
+@router.delete("/credentials/{cred_id:int}", status_code=204)
+async def delete_credential(cred_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
+    c = await _owned_cred(db, user.id, cred_id)
+    c.deleted_at = _now()
+    c.encrypted_password = None
+    c.encrypted_totp = None
+    await db.commit()
+    return Response(status_code=204)
+
+
+# ---- Site skills -------------------------------------------------------------------
+
+class SkillIn(BaseModel):
+    content_md: str = Field(min_length=1, max_length=30_000)
+
+
+def _skill_out(s: SiteSkill) -> dict:
+    return {"id": s.id, "domain": s.domain, "content_md": s.content_md, "updated_by": s.updated_by,
+            "runs_used": s.runs_used, "updated_at": s.updated_at}
+
+
+@router.get("/skills")
+async def list_skills(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> list[dict]:
+    rows = (
+        await db.execute(select(SiteSkill).where(SiteSkill.user_id == user.id).order_by(SiteSkill.domain))
+    ).scalars().all()
+    return [_skill_out(s) for s in rows]
+
+
+async def upsert_skill(db: AsyncSession, user_id: int, domain: str, content: str, by: str) -> SiteSkill:
+    key = aa.site_key(domain)
+    if "." not in key:
+        raise ValueError("domain must look like greenhouse.io")
+    s = (
+        await db.execute(select(SiteSkill).where(SiteSkill.user_id == user_id, SiteSkill.domain == key))
+    ).scalar_one_or_none()
+    if s is None:
+        s = SiteSkill(user_id=user_id, domain=key, content_md=content, updated_by=by, runs_used=0)
+        db.add(s)
+    else:
+        s.content_md, s.updated_by = content, by
+    return s
+
+
+@router.put("/skills/{domain}")
+async def save_skill(
+    domain: str, payload: SkillIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    try:
+        s = await upsert_skill(db, user.id, domain, payload.content_md.strip(), "user")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    await db.commit()
+    await db.refresh(s)
+    return _skill_out(s)
+
+
+@router.delete("/skills/{skill_id:int}", status_code=204)
+async def delete_skill(skill_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
+    s = await db.get(SiteSkill, skill_id)
+    if s is None or s.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Skill not found.")
+    await db.delete(s)
+    await db.commit()
+    return Response(status_code=204)
+
+
+# ---- Answer bank -------------------------------------------------------------------
+
+class QAIn(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    answer: str = Field(min_length=1, max_length=8000)
+
+
+@router.get("/answers")
+async def list_answers(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> list[dict]:
+    rows = (
+        await db.execute(
+            select(QuestionAnswer).where(QuestionAnswer.user_id == user.id).order_by(QuestionAnswer.updated_at.desc())
+        )
+    ).scalars().all()
+    return [{"id": r.id, "question": r.question_text, "answer": r.answer, "source": r.source,
+             "updated_at": r.updated_at} for r in rows]
+
+
+@router.post("/answers", status_code=201)
+async def add_answer(payload: QAIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    await aa.remember_answer(db, user.id, payload.question, payload.answer, "manual")
+    await db.commit()
+    return {"ok": True}
+
+
+@router.put("/answers/{qa_id:int}")
+async def edit_answer(
+    qa_id: int, payload: QAIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    r = await db.get(QuestionAnswer, qa_id)
+    if r is None or r.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Answer not found.")
+    r.question_text = payload.question.strip()
+    r.question_hash = aa.question_hash(r.question_text)
+    r.answer = payload.answer.strip()
+    r.source = "manual"
+    await db.commit()
+    return {"ok": True}
+
+
+@router.delete("/answers/{qa_id:int}", status_code=204)
+async def delete_answer(qa_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
+    r = await db.get(QuestionAnswer, qa_id)
+    if r is None or r.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Answer not found.")
+    await db.delete(r)
+    await db.commit()
+    return Response(status_code=204)
+
+
+# ---- Agent MCP ---------------------------------------------------------------------
+
+_S = {"type": "string"}
+AGENT_TOOLS: list[dict] = [
+    {"name": "get_application_materials",
+     "description": "The applicant's contact details, names, work authorization, preferences, saved standard answers, the job, the files to upload and the cover letter text. Call this first.",
+     "inputSchema": _obj({})},
+    {"name": "list_credentials",
+     "description": "Stored logins (id, domain, label, username — never the password). Pass the site's host (e.g. acme.wd5.myworkdayjobs.com) to get only the ones for it.",
+     "inputSchema": _obj({"host": _S})},
+    {"name": "type_credential",
+     "description": "Type a stored login value into the field that currently has focus — click the field first. field: username | password | totp_code. You never see the value. Refused if the focused field isn't on the credential's site.",
+     "inputSchema": _obj({"credential_id": {"type": "integer"}, "field": {"type": "string", "enum": ["username", "password", "totp_code"]}},
+                         ["credential_id", "field"])},
+    {"name": "get_site_skill",
+     "description": "The learned playbook for a site (by host or domain), or a note that none exists yet.",
+     "inputSchema": _obj({"domain": _S}, ["domain"])},
+    {"name": "save_site_skill",
+     "description": "Replace the site's playbook with an updated, concise markdown version (merge in what you learned; no personal data, answers or credentials). Call before finishing for every site you worked on.",
+     "inputSchema": _obj({"domain": _S, "content_md": _S}, ["domain", "content_md"])},
+    {"name": "recall_answers",
+     "description": "Search the applicant's saved answers to application questions. query = a few words from the question; omit to list recent ones.",
+     "inputSchema": _obj({"query": _S})},
+    {"name": "remember_answer",
+     "description": "Save a question/answer pair for future applications — only facts the user stated or that are in the materials.",
+     "inputSchema": _obj({"question": _S, "answer": _S}, ["question", "answer"])},
+    {"name": "report_progress",
+     "description": "Tell the user what you're doing (shown live on the Auto Apply page).",
+     "inputSchema": _obj({"message": _S}, ["message"])},
+    {"name": "ask_user",
+     "description": "Ask the user something you can't find out yourself, or ask them to act in the live browser (CAPTCHA, verification code). Blocks until they reply (up to 30 min); returns their answer.",
+     "inputSchema": _obj({"question": _S}, ["question"])},
+    {"name": "request_submit_approval",
+     "description": "Before the final submit: summarize what you entered and wait for the user. Returns 'APPROVED…' or 'REJECTED: <note>'. Not needed when auto-submit is on (returns APPROVED immediately).",
+     "inputSchema": _obj({"summary": _S}, ["summary"])},
+    {"name": "finish",
+     "description": "End the run. status: submitted (only after a real submit + confirmation) | failed (explain where and why in summary).",
+     "inputSchema": _obj({"status": {"type": "string", "enum": ["submitted", "failed"]}, "summary": _S, "confirmation": _S},
+                         ["status", "summary"])},
+]
+_TOOL_NAMES = {t["name"] for t in AGENT_TOOLS}
+
+
+async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[Any, bool]:
+    """(result, is_error). Long waits (ask_user / approval) hold no DB session."""
+    Session = aa._session_factory()
+    label = f"Auto-apply run #{run_id}"
+    if name == "report_progress":
+        msg = str(a.get("message") or "")[:2000]
+        await aa.add_step(run_id, "progress", {"text": msg})
+        aa._emit(run_id, label, {"kind": "text", "text": msg})
+        return "ok", False
+    if name == "ask_user":
+        q = str(a.get("question") or "").strip()
+        if not q:
+            return "question is required", True
+        return await aa.wait_for_user(run_id, q, "question", label), False
+    if name == "request_submit_approval":
+        summary = str(a.get("summary") or "").strip()
+        async with Session() as db:
+            run = await db.get(ApplyRun, run_id)
+            if run.auto_submit:
+                res = dict(run.result or {})
+                res["approved"] = True
+                run.result = res
+                await db.commit()
+                await aa.add_step(run_id, "progress", {"text": "Auto-submit is on — submitting.", "summary": summary[:4000]})
+                return "APPROVED (auto-submit is on)", False
+        return await aa.wait_for_user(run_id, f"Ready to submit?\n\n{summary}", "approval", label), False
+    if name == "finish":
+        status = a.get("status")
+        if status not in ("submitted", "failed"):
+            return "status must be submitted or failed", True
+        return await aa.finish_run(run_id, status, str(a.get("summary") or ""), a.get("confirmation")), False
+
+    async with Session() as db:
+        if name == "get_application_materials":
+            run = await db.get(ApplyRun, run_id)
+            job = await db.get(TrackedJob, run.tracked_job_id)
+            files = {}
+            d = aa.APPLY_FILES / f"run-{run_id}"
+            if d.is_dir():
+                for p in sorted(d.iterdir()):
+                    files["cover_letter" if "Cover" in p.name else "resume"] = str(p)
+            m = await aa.build_materials(db, user_id, job, files)
+            m["saved_answers"] = await aa.recall_answers(db, user_id, None)
+            m["apply_url"] = run.apply_url
+            return m, False
+        if name == "list_credentials":
+            rows = await aa.credentials_for(db, user_id, a.get("host"))
+            return [{"id": c.id, "domain": c.domain, "label": c.label, "username": c.username,
+                     "has_password": bool(c.encrypted_password), "has_totp": bool(c.encrypted_totp),
+                     "notes": c.notes} for c in rows], False
+        if name == "type_credential":
+            c = await db.get(SiteCredential, int(a.get("credential_id") or 0))
+            if c is None or c.user_id != user_id or c.deleted_at is not None:
+                return "No such credential.", True
+            field = a.get("field")
+            if field == "username":
+                value = c.username
+            elif field == "password":
+                value = decrypt_secret(c.encrypted_password) if c.encrypted_password else None
+            elif field == "totp_code":
+                value = aa.totp_now(decrypt_secret(c.encrypted_totp)) if c.encrypted_totp else None
+            else:
+                return "field must be username, password or totp_code", True
+            if not value:
+                return f"That credential has no {field} stored — ask the user.", True
+            domain = c.domain
+            c.last_used_at = _now()
+            await db.commit()
+        elif name == "get_site_skill":
+            key = aa.site_key(a.get("domain"))
+            s = (
+                await db.execute(select(SiteSkill).where(SiteSkill.user_id == user_id, SiteSkill.domain == key))
+            ).scalar_one_or_none()
+            return (s.content_md if s else f"No skill for {key} yet — you'll write the first one."), False
+        elif name == "save_site_skill":
+            content = str(a.get("content_md") or "").strip()[:30_000]
+            if not content:
+                return "content_md is required", True
+            try:
+                s = await upsert_skill(db, user_id, str(a.get("domain") or ""), content, "agent")
+            except ValueError as exc:
+                return str(exc), True
+            await db.commit()
+            await aa.add_step(run_id, "progress", {"text": f"Updated the site skill for {s.domain}."})
+            return f"Saved the skill for {s.domain}.", False
+        elif name == "recall_answers":
+            return await aa.recall_answers(db, user_id, a.get("query")), False
+        elif name == "remember_answer":
+            await aa.remember_answer(db, user_id, str(a.get("question") or ""), str(a.get("answer") or ""), "agent")
+            await db.commit()
+            return "Saved.", False
+        else:
+            return f"Unknown tool {name}", True
+
+    # type_credential — the HTTP call happens with no DB session open, and
+    # the secret goes straight to the vault helper, never into a reply.
+    try:
+        out = await aa.browser_call("POST", "/type", {"text": value, "domain": domain})
+    except aa.BrowserError as exc:
+        return str(exc), True
+    await aa.add_step(run_id, "progress", {"text": f"Typed the stored {field.replace('_', ' ')} on {out.get('host')}."})
+    return f"Typed the {field.replace('_', ' ')} into the focused field on {out.get('host')}.", False
+
+
+async def _agent_dispatch(msg: dict, run_id: int, user_id: int) -> Optional[dict]:
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
+        return _rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
+    method, req_id, params = msg["method"], msg.get("id"), msg.get("params") or {}
+    if "id" not in msg:
+        return None
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        return _rpc_result(req_id, {
+            "protocolVersion": requested if requested in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "jsp-auto-apply", "version": "1.0.0"},
+        })
+    if method == "ping":
+        return _rpc_result(req_id, {})
+    if method == "tools/list":
+        return _rpc_result(req_id, {"tools": AGENT_TOOLS})
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name not in _TOOL_NAMES or not isinstance(args, dict):
+            return _rpc_error(req_id, -32602, f"Unknown tool: {name}")
+        try:
+            out, is_err = await _agent_tool(run_id, user_id, name, args)
+        except Exception as exc:  # surface, don't crash the agent's session
+            return _rpc_result(req_id, _tool_text(f"{type(exc).__name__}: {exc}", is_error=True))
+        return _rpc_result(req_id, _tool_text(out, is_error=is_err))
+    return _rpc_error(req_id, -32601, f"Method not found: {method}")
+
+
+@router.post("/agent-mcp")
+async def agent_mcp(request: Request) -> Response:
+    auth = request.headers.get("authorization") or ""
+    token = auth.split(" ", 1)[1].strip() if auth.lower().startswith("bearer ") else ""
+    async with aa._session_factory()() as db:
+        run = await aa.run_for_token(db, token)
+        ids = (run.id, run.user_id) if run else None
+    if ids is None:
+        return JSONResponse({"error": "invalid or expired run token"}, status_code=401)
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse(_rpc_error(None, -32700, "Parse error"), status_code=400)
+    if isinstance(body, list):
+        replies = [r for r in [await _agent_dispatch(m, *ids) for m in body] if r]
+        return JSONResponse(replies) if replies else Response(status_code=202)
+    reply = await _agent_dispatch(body, *ids)
+    return JSONResponse(reply) if reply is not None else Response(status_code=202)
+
+
+@router.get("/agent-mcp")
+async def agent_mcp_get() -> Response:
+    return Response(status_code=405)

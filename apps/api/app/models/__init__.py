@@ -98,3 +98,4 @@ __all__ = [
 ]
 from app.models.game import GameLedger, GameState  # noqa: E402,F401
 from app.models.outbox import OutboxConfig, OutboxJob  # noqa: E402,F401
+from app.models.autoapply import ApplyRun, ApplyRunStep, QuestionAnswer, SiteCredential, SiteSkill  # noqa: E402,F401

@@ -251,6 +251,7 @@ async def stream_claude_prompt(
     cwd: str | None = None,
     timeout_seconds: int = 300,
     action: str | None = None,
+    extra_args: list[str] | None = None,
 ):
     """Run Claude Code with `--output-format stream-json` and yield each
     event (parsed dict) as it arrives.
@@ -338,6 +339,9 @@ async def stream_claude_prompt(
         cmd += ["--append-system-prompt", system_prompt_append]
     if allowed_tools:
         cmd += ["--allowedTools", ",".join(allowed_tools)]
+    if extra_args:
+        # e.g. --mcp-config / --disallowedTools for the auto-apply agent.
+        cmd += list(extra_args)
 
     env = os.environ.copy()
     env["LANG"] = "C.UTF-8"

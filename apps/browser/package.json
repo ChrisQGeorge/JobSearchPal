@@ -1,0 +1,9 @@
+{
+  "name": "jsp-browser",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@playwright/mcp": "0.0.85",
+    "playwright-core": "1.66.0-alpha-2026-11-09"
+  }
+}

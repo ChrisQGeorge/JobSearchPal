@@ -11,6 +11,7 @@ import { api, apiUrl, ApiError } from "@/lib/api";
 import { scoredOnlyParam } from "@/lib/queuePrefs";
 import { AwaitingHumanBox } from "./_AwaitingHuman";
 import { SolOutboxCard } from "./_SolOutbox";
+import { AutoApplyButton } from "./_AutoApply";
 import { PostingPreview } from "./_PostingPreview";
 import {
   ARTIFACT_KINDS,
@@ -161,6 +162,7 @@ export default function JobDetailPage({
               setJob((prev) => (prev ? { ...prev, status: s } : prev))
             }
           />
+          <AutoApplyButton jobId={job.id} />
           <WriteDocButton jobId={job.id} docType="resume" label="Write resume" />
           <WriteDocButton
             jobId={job.id}
