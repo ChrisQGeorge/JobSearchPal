@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PageShell } from "@/components/PageShell";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -639,6 +639,15 @@ function StrategyPanel() {
       });
   }, []);
 
+  // Set on unmount so run()'s poll loop doesn't outlive the dashboard.
+  const stopped = useRef(false);
+  useEffect(
+    () => () => {
+      stopped.current = true;
+    },
+    [],
+  );
+
   // Queue the run (fast request — the advisor itself executes on the
   // Companion task queue; the old foreground call outlived the Next.js
   // proxy timeout and surfaced as a bodyless 500), then poll the stored
@@ -647,11 +656,13 @@ function StrategyPanel() {
     setRunning(true);
     setErr(null);
     const prev = computedAt;
+    stopped.current = false;
     try {
       await api.post("/api/v1/metrics/strategy");
       const deadline = Date.now() + 5 * 60_000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 5000));
+        if (stopped.current) return; // left the dashboard — stop polling
         const latest = await api.get<StrategyLatest>(
           "/api/v1/metrics/strategy/latest",
         );

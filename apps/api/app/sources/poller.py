@@ -323,16 +323,27 @@ async def _insert_leads(
     # the next access.
     # `existing` lets a chunked caller (file import) fetch this once and
     # share it across chunks; it's updated in place.
+    # Only THIS batch's ids are looked up (in chunks) — a long-lived source
+    # has tens of thousands of stored leads, and loading every one of their
+    # ids on each poll was most of the dedupe cost.
     if existing is None:
-        existing = set(
-            (
-                await db.execute(
-                    select(JobLead.external_id).where(
-                        JobLead.source_id == source.id,
+        batch_ids = list({
+            (r.get("external_id") or "").strip()[:255]
+            for r in raw_leads
+            if (r.get("external_id") or "").strip()
+        })
+        existing = set()
+        for i in range(0, len(batch_ids), 1000):
+            existing.update(
+                (
+                    await db.execute(
+                        select(JobLead.external_id).where(
+                            JobLead.source_id == source.id,
+                            JobLead.external_id.in_(batch_ids[i:i + 1000]),
+                        )
                     )
-                )
-            ).scalars().all()
-        )
+                ).scalars().all()
+            )
     existing_ext = existing
 
     inserted = 0
@@ -814,41 +825,66 @@ async def _due_sources(db: AsyncSession) -> list[JobSource]:
     return due
 
 
+EXPIRE_EVERY = timedelta(minutes=10)
+_last_expire: Optional[datetime] = None
+
+
 async def _tick() -> bool:
     """One poller pass. Returns True when a Bright Data keyword run is
-    still in flight, so the caller ticks faster until it finishes."""
+    still in flight, so the caller ticks faster until it finishes.
+
+    Each step gets its own short transaction: the lead-expiry UPDATE
+    commits on its own (it used to keep its row locks on every `new` lead
+    for the whole tick — across every source's HTTP fetch — so dismissing
+    or promoting a lead in the UI could block for minutes), and every
+    source is polled and committed in its own session."""
+    global _last_expire
     active = False
-    async with SessionLocal() as db:
+    now = _now()
+    if _last_expire is None or now - _last_expire >= EXPIRE_EVERY:
+        _last_expire = now
         try:
-            expired = await _expire_old_leads(db)
+            async with SessionLocal() as db:
+                expired = await _expire_old_leads(db)
+                await db.commit()
             if expired:
                 log.info("Expired %d stale leads", expired)
-            due = await _due_sources(db)
-            for source in due:
+        except Exception:
+            log.exception("Lead expiry failed")
+    try:
+        async with SessionLocal() as db:
+            due_ids = [s.id for s in await _due_sources(db)]
+    except Exception:
+        log.exception("Source poll tick failed")
+        return False
+    for source_id in due_ids:
+        async with SessionLocal() as db:
+            try:
+                source = await db.get(JobSource, source_id)
+                if source is None:
+                    continue
                 count, err = await poll_source(db, source)
                 if _run_of(source) is not None:
                     active = True
-                    # Commit per source so each search's leads show up
-                    # in the inbox as soon as they're imported.
-                    await db.commit()
-                if err is not None:
-                    log.info(
-                        "source %s/%s poll error: %s",
-                        source.kind,
-                        source.slug_or_url,
-                        err,
-                    )
-                else:
-                    log.info(
-                        "source %s/%s polled — %d new leads",
-                        source.kind,
-                        source.slug_or_url,
-                        count,
-                    )
-            await db.commit()
-        except Exception:
-            log.exception("Source poll tick failed")
-            await db.rollback()
+                await db.commit()
+            except Exception:
+                log.exception("Source poll failed for source %s", source_id)
+                await db.rollback()
+                continue
+            if err is not None:
+                log.info(
+                    "source %s/%s poll error: %s",
+                    source.kind,
+                    source.slug_or_url,
+                    err,
+                )
+            else:
+                log.info(
+                    "source %s/%s polled — %d new leads",
+                    source.kind,
+                    source.slug_or_url,
+                    count,
+                )
     return active
 
 

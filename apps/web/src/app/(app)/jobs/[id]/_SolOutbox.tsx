@@ -53,6 +53,13 @@ export function SolOutboxCard({ jobId, onJobChanged }: { jobId: number; onJobCha
 
   const load = useCallback(async () => {
     try {
+      // Cached "is the outbox set up?" check, so job pages don't query the
+      // outbox at all for users who never connected it.
+      const ov = await api.cached<{ connected: boolean }>("/api/v1/outbox", 300_000);
+      if (!ov.connected) {
+        setSt(null);
+        return;
+      }
       setSt(await api.get<OutboxJobState>(`/api/v1/outbox/jobs/${jobId}`));
     } catch {
       setSt(null);

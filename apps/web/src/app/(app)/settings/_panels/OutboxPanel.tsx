@@ -101,11 +101,16 @@ export function OutboxPanel() {
   const [applicant, setApplicant] = useState<Applicant>({});
   const [author, setAuthor] = useState({ name: "", email: "" });
 
-  const load = useCallback(async () => {
+  // Both requests in parallel; `withRows=false` (sync polling) skips the
+  // job list, which is refetched once when the sync finishes.
+  const load = useCallback(async (withRows = true) => {
     try {
-      const o = await api.get<Overview>("/api/v1/outbox");
+      const [o, r] = await Promise.all([
+        api.get<Overview>("/api/v1/outbox"),
+        withRows ? api.get<OutboxRow[]>("/api/v1/outbox/jobs") : Promise.resolve(null),
+      ]);
       setOv(o);
-      setRows(await api.get<OutboxRow[]>("/api/v1/outbox/jobs"));
+      if (r) setRows(r);
       return o;
     } catch {
       setMsg("Couldn't load the outbox settings.");
@@ -124,7 +129,10 @@ export function OutboxPanel() {
 
   useEffect(() => {
     if (!ov?.running) return;
-    const t = setTimeout(load, 3000);
+    const t = setTimeout(async () => {
+      const o = await load(false);
+      if (o && !o.running) void load();
+    }, 3000);
     return () => clearTimeout(t);
   }, [ov, load]);
 

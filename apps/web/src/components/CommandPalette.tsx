@@ -70,9 +70,9 @@ export function CommandPalette() {
       api
         .cached<JobLite[]>("/api/v1/jobs/lite", 30_000)
         .catch(() => [] as JobLite[]),
-      api.get<Org[]>("/api/v1/organizations").catch(() => [] as Org[]),
+      api.cached<Org[]>("/api/v1/organizations", 60_000).catch(() => [] as Org[]),
       api
-        .get<GeneratedDocument[]>("/api/v1/documents")
+        .cached<GeneratedDocument[]>("/api/v1/documents", 60_000)
         .catch(() => [] as GeneratedDocument[]),
       api.cached<Skill[]>("/api/v1/history/skills", 60_000).catch(() => [] as Skill[]),
     ]).then(([j, o, d, s]) => {

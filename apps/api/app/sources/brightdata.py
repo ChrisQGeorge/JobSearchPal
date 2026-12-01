@@ -256,9 +256,10 @@ async def _poll_snapshot(
                     f"Bright Data snapshot poll failed: {exc}"
                 ) from exc
             if resp.status_code == 200:
-                # Ready — body is the JSON array.
+                # Ready — body is the JSON array (often several MB):
+                # parse it off the event loop.
                 try:
-                    data = resp.json()
+                    data = await asyncio.to_thread(resp.json)
                 except ValueError as exc:
                     raise RuntimeError(
                         f"Bright Data snapshot returned non-JSON: {exc}"
@@ -644,7 +645,10 @@ async def _run_brightdata(
         records = await _poll_snapshot(
             api_key, pending.strip(), wait_seconds=wait_seconds or RESUME_WAIT_SECONDS
         )
-        return [lead for lead in (record_to_lead(r) for r in records) if lead is not None]
+        # Per-record html→markdown + regexes: off the event loop.
+        return await asyncio.to_thread(
+            lambda: [lead for lead in (record_to_lead(r) for r in records) if lead is not None]
+        )
     snapshot_id = await _trigger(
         api_key, dataset_id, inputs, limit_per_input=limit
     )
@@ -930,7 +934,10 @@ async def download_keyword_snapshot(api_key: str, snapshot_id: str) -> list[dict
     """Leads from a ready snapshot (raises SnapshotPending if Bright Data
     is still packaging it — retried next tick)."""
     records = await _poll_snapshot(api_key, snapshot_id, wait_seconds=30)
-    return [lead for lead in (_to_lead_linkedin(r) for r in records) if lead is not None]
+    # Per-record html→markdown + regexes: off the event loop.
+    return await asyncio.to_thread(
+        lambda: [lead for lead in (_to_lead_linkedin(r) for r in records) if lead is not None]
+    )
 
 
 async def fetch_glassdoor(

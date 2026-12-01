@@ -229,7 +229,10 @@ export default function QueuePage() {
   useEffect(() => {
     if (pollRef.current) clearInterval(pollRef.current);
     const ms = hasProcessing ? 3000 : hasPending ? 15000 : 30000;
-    pollRef.current = setInterval(refresh, ms);
+    // Hidden tab: skip ticks (the live stream still delivers progress).
+    pollRef.current = setInterval(() => {
+      if (!document.hidden) refresh();
+    }, ms);
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
     };
@@ -1281,7 +1284,9 @@ function WorkerParallelismControl() {
   useEffect(() => {
     void load(true);
     // Live "running" counts per lane.
-    const t = setInterval(() => void load(false), 5000);
+    const t = setInterval(() => {
+      if (!document.hidden) void load(false);
+    }, 5000);
     return () => clearInterval(t);
   }, []);
 

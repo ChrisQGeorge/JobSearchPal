@@ -65,7 +65,7 @@ export function EducationPanel() {
         </div>
       ) : null}
 
-      {loading ? (
+      {loading && items.length === 0 ? (
         <p className="text-corp-muted text-sm">Loading...</p>
       ) : items.length === 0 && !creating ? (
         <div className="jsp-card p-5 text-corp-muted text-sm">
@@ -283,7 +283,7 @@ function CoursesPanel({
         />
       ) : null}
 
-      {loading ? (
+      {loading && courses.length === 0 ? (
         <p className="text-xs text-corp-muted">Loading...</p>
       ) : courses.length === 0 && !adding ? (
         <p className="text-xs text-corp-muted">No courses yet.</p>

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState, use as usePromise } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, use as usePromise } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { OrganizationCombobox } from "@/components/OrganizationCombobox";
 import { PageShell } from "@/components/PageShell";
@@ -454,7 +454,12 @@ function ReviewAction({
     return next;
   }, []);
 
+  // Only when this component can show anything (it renders nothing for a
+  // triaged job opened outside the review flow) — the queue is a scan of
+  // every to_review job, so don't load it on every job page.
+  const reviewActive = status === "to_review" || inReviewFlow;
   useEffect(() => {
+    if (!reviewActive) return;
     let cancelled = false;
     fetchQueue().catch(() => {
       // Best-effort on mount; advancing re-fetches on demand.
@@ -463,7 +468,7 @@ function ReviewAction({
     return () => {
       cancelled = true;
     };
-  }, [jobId, fetchQueue]);
+  }, [jobId, reviewActive, fetchQueue]);
 
   // Remaining = jobs that will still need review AFTER this action. When
   // status is to_review, any triage button clears this row, so subtract 1.
@@ -1081,13 +1086,20 @@ function OverviewTab({
     setForm(job);
   }, [job]);
 
-  const dirty =
-    JSON.stringify(
-      Object.fromEntries(Object.entries(form).filter(([k]) => !["created_at", "updated_at", "organization_name"].includes(k))),
-    ) !==
-    JSON.stringify(
-      Object.fromEntries(Object.entries(job).filter(([k]) => !["created_at", "updated_at", "organization_name"].includes(k))),
-    );
+  // Field-by-field: edits replace only the changed key, so untouched fields
+  // (job description, analysis JSON, …) are the same object and skip the
+  // stringify — serializing the whole job twice per keystroke was slow.
+  const dirty = useMemo(() => {
+    const ignored = new Set(["created_at", "updated_at", "organization_name"]);
+    const f = form as unknown as Record<string, unknown>;
+    const j = job as unknown as Record<string, unknown>;
+    const keys = new Set([...Object.keys(f), ...Object.keys(j)]);
+    for (const k of keys) {
+      if (ignored.has(k) || f[k] === j[k]) continue;
+      if (JSON.stringify(f[k]) !== JSON.stringify(j[k])) return true;
+    }
+    return false;
+  }, [form, job]);
 
   async function save() {
     setSaving(true);
@@ -4072,7 +4084,8 @@ function CompanyResearchPanel({
   async function refresh() {
     setLoading(true);
     try {
-      setOrg(await api.get<OrgFull>(`/api/v1/organizations/${organizationId}`));
+      // Shared with the company picker's label lookup (same URL, cached).
+      setOrg(await api.cached<OrgFull>(`/api/v1/organizations/${organizationId}`, 60_000));
     } finally {
       setLoading(false);
     }

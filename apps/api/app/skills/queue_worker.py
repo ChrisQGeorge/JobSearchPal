@@ -1361,6 +1361,8 @@ async def _handle_tailor(item: JobFetchQueue) -> None:
             else "tailor_cover_letter" if doc_type == "cover_letter"
             else "tailor_other"
         )
+        # Release the background connection for the (minutes-long) LLM call.
+        await db.commit()
         try:
             final_text = await queue_bus.run_claude_to_bus(
                 prompt=prompt,
@@ -1495,6 +1497,8 @@ async def _handle_humanize(item: JobFetchQueue) -> None:
         label = row.label or f"Humanize: {source_title}"
 
         # First pass. Rate limits park the queue row; other errors mark the doc.
+        # Release the background connection for the (minutes-long) LLM call.
+        await db.commit()
         try:
             final_text = await queue_bus.run_claude_to_bus(
                 prompt=prompt,
@@ -1575,6 +1579,8 @@ async def _handle_humanize(item: JobFetchQueue) -> None:
                     ).text,
                 },
             ).text
+            # Release the background connection for the (minutes-long) LLM call.
+            await db.commit()
             try:
                 fix_text = await queue_bus.run_claude_to_bus(
                     prompt=fix_prompt,
@@ -1799,6 +1805,8 @@ async def _handle_prep(item: JobFetchQueue) -> None:
         )
 
         label = row.label or f"Prep: {job.title}"
+        # Release the background connection for the (minutes-long) LLM call.
+        await db.commit()
         try:
             final_text = await queue_bus.run_claude_to_bus(
                 prompt=prompt,
@@ -1888,6 +1896,8 @@ async def _handle_strategy(item: JobFetchQueue) -> None:
 
         prompt = await build_strategy_prompt(db, row.user_id)
         label = row.label or "Strategy briefing"
+        # Release the background connection for the (minutes-long) LLM call.
+        await db.commit()
         try:
             final_text = await queue_bus.run_claude_to_bus(
                 prompt=prompt,
@@ -2010,6 +2020,8 @@ async def _handle_extractor_gen(item: JobFetchQueue) -> None:
         }).text
 
         label = row.label or f"Write extractor: {domain}"
+        # Release the background connection for the (minutes-long) LLM call.
+        await db.commit()
         try:
             final_text = await queue_bus.run_claude_to_bus(
                 prompt=prompt,

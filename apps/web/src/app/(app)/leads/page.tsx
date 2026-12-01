@@ -10,7 +10,7 @@
 // they inflate active-application counts.
 
 import Link from "next/link";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { PageShell } from "@/components/PageShell";
 import { api, apiUrl, ApiError } from "@/lib/api";
 import { FileImport } from "./_panels/FileImport";
@@ -604,7 +604,11 @@ export default function LeadsPage() {
     };
   }
 
+  // Latest request wins: a slow earlier page/filter response must not
+  // overwrite a newer one.
+  const leadsSeqRef = useRef(0);
   async function loadLeads(pageArg: number = page) {
+    const seq = ++leadsSeqRef.current;
     try {
       const params = new URLSearchParams();
       params.set("state", stateFilter);
@@ -619,6 +623,7 @@ export default function LeadsPage() {
         items: Lead[];
         filter_counts?: Record<string, number>;
       }>(`/api/v1/job-leads/page?${params.toString()}`);
+      if (seq !== leadsSeqRef.current) return;
       setFilterCounts(out.filter_counts ?? {});
       // Page emptied by an action (e.g. dismissed the last page) — step back.
       if (out.items.length === 0 && out.total > 0 && pageArg > 0) {
@@ -649,6 +654,7 @@ export default function LeadsPage() {
     if (!pendingIds) return;
     let lastTotal = -1;
     const t = setInterval(async () => {
+      if (document.hidden) return; // resumes when the tab is visible
       try {
         const s = await api.get<Source[]>("/api/v1/job-sources");
         setSources(s);
@@ -677,7 +683,14 @@ export default function LeadsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stateFilter, sourceFilter, remoteOnly, debouncedSearch, pageSize, filtersVersion]);
 
+  // Skips its first run: the filters effect above already loads page 0 on
+  // mount (both used to fire — two identical, expensive page queries).
+  const pageEffectRan = useRef(false);
   useEffect(() => {
+    if (!pageEffectRan.current) {
+      pageEffectRan.current = true;
+      return;
+    }
     void loadLeads(page);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page]);

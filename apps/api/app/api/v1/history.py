@@ -794,19 +794,17 @@ async def skill_attachments(
             )
         ).scalars().all()
     )
+    def _other(l):
+        if l.to_entity_id == skill_id and l.to_entity_type == "skill":
+            return l.from_entity_type, l.from_entity_id
+        return l.to_entity_type, l.to_entity_id
+
+    # One label query per entity type (was one or two per link).
+    labels = await _labels_for_many(db, {_other(l) for l in link_rows})
     other_links: list[dict] = []
     for l in link_rows:
-        if l.to_entity_id == skill_id and l.to_entity_type == "skill":
-            other_type = l.from_entity_type
-            other_id = l.from_entity_id
-        else:
-            other_type = l.to_entity_type
-            other_id = l.to_entity_id
-        label = None
-        try:
-            label = await _label_for(db, other_type, other_id)
-        except Exception:
-            pass
+        other_type, other_id = _other(l)
+        label = labels.get((other_type, other_id))
         other_links.append(
             {
                 "link_id": l.id,
@@ -1014,21 +1012,25 @@ async def create_skill(
     if not name:
         raise HTTPException(status_code=422, detail="name is required")
     lname = name.lower()
-    # Check both primary name AND aliases for an existing match.
-    all_rows = (
+    # Check both primary name AND aliases for an existing match. Scan
+    # narrow (id, name, aliases) rows — not the whole catalog's full rows —
+    # and load only the matching skill.
+    match_id = None
+    for sid, sname, aliases in (
         await db.execute(
-            select(Skill).where(
+            select(Skill.id, Skill.name, Skill.aliases).where(
                 Skill.user_id == user.id,
                 Skill.deleted_at.is_(None),
             )
         )
-    ).scalars().all()
-    for r in all_rows:
-        if (r.name or "").lower() == lname:
-            return r
-        for alias in (r.aliases or []):
-            if isinstance(alias, str) and alias.lower() == lname:
-                return r
+    ).all():
+        if (sname or "").lower() == lname or any(
+            isinstance(a, str) and a.lower() == lname for a in (aliases or [])
+        ):
+            match_id = sid
+            break
+    if match_id is not None:
+        return await db.get(Skill, match_id)
     obj = Skill(user_id=user.id, **payload.model_dump(exclude_unset=True))
     db.add(obj)
     await db.commit()

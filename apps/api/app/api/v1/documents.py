@@ -442,6 +442,10 @@ async def download_document_pdf(
             status_code=409,
             detail="Document has no content yet (still generating, or the run failed).",
         )
+    # Everything from the DB first, then release the connection for the
+    # (1–3 s) render — a browsing request shouldn't sit on it meanwhile.
+    filename = await _pdf_filename_base(db, user, doc) + ".pdf"
+    await db.commit()
     try:
         pdf = await asyncio.to_thread(
             _render_doc_pdf_sync, doc.title or f"Document {doc.id}", body
@@ -458,7 +462,6 @@ async def download_document_pdf(
     except Exception as exc:  # pragma: no cover — malformed markdown, font issues
         log.exception("PDF render failed for document %d", doc_id)
         raise HTTPException(status_code=500, detail=f"PDF render failed: {exc}")
-    filename = await _pdf_filename_base(db, user, doc) + ".pdf"
     return Response(
         content=pdf,
         media_type="application/pdf",

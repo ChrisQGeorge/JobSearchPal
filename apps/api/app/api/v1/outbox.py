@@ -21,7 +21,7 @@ from typing import Any, Optional
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -66,19 +66,29 @@ async def _overview(db: AsyncSession, user_id: int) -> dict[str, Any]:
     state = dict(row.state) if row else {}
     cred = await _credential(db, user_id)
     connected = bool(cfg.get("repo")) and cred is not None and cred.deleted_at is None
-    counts = {"total": 0, "published": 0, "pending": 0, "applied": 0, "skipped": 0, "closed": 0, "withdrawn": 0, "errors": 0}
-    for o in (await db.execute(select(OutboxJob).where(OutboxJob.user_id == user_id))).scalars():
-        counts["total"] += 1
-        if o.withdrawn_at:
-            counts["withdrawn"] += 1
-        elif o.published_at:
-            counts["published"] += 1
-        else:
-            counts["pending"] += 1
-        if o.sol_status in ("applied", "skipped", "closed"):
-            counts[o.sol_status] += 1
-        if o.last_error:
-            counts["errors"] += 1
+    # One aggregate query (was: every outbox row loaded to count in Python).
+    def _n(cond):
+        return func.coalesce(func.sum(case((cond, 1), else_=0)), 0)
+
+    O = OutboxJob
+    row = (
+        await db.execute(
+            select(
+                func.count(O.id),
+                _n(O.withdrawn_at.is_not(None)),
+                _n(and_(O.withdrawn_at.is_(None), O.published_at.is_not(None))),
+                _n(and_(O.withdrawn_at.is_(None), O.published_at.is_(None))),
+                _n(O.sol_status == "applied"),
+                _n(O.sol_status == "skipped"),
+                _n(O.sol_status == "closed"),
+                _n(O.last_error.is_not(None)),
+            ).where(O.user_id == user_id)
+        )
+    ).one()
+    counts = dict(zip(
+        ("total", "withdrawn", "published", "pending", "applied", "skipped", "closed", "errors"),
+        (int(v or 0) for v in row),
+    ))
     return {
         "connected": connected,
         "repo": cfg.get("repo"),

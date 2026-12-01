@@ -10,7 +10,7 @@ from __future__ import annotations
 import csv
 import io
 from datetime import date, datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import (
     APIRouter,
@@ -22,7 +22,7 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import defer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -923,14 +923,26 @@ async def list_leads_page(
         from app.skills.lead_filters import filter_condition, get_filters
 
         base_conds = _lead_where(user.id, base)
+        # All filter counts in ONE pass over the leads (was one regex scan
+        # of every lead per saved filter).
+        live: list[tuple[str, Any]] = []
         for flt in get_filters(user.id):
             cond = filter_condition(JobLead, flt)
             if cond is None:
                 filter_counts[flt["id"]] = 0
-                continue
-            filter_counts[flt["id"]] = (
-                await db.execute(select(func.count(JobLead.id)).where(*base_conds, cond))
-            ).scalar_one()
+            else:
+                live.append((flt["id"], cond))
+        if live:
+            sums = (
+                await db.execute(
+                    select(*[
+                        func.coalesce(func.sum(case((cond, 1), else_=0)), 0)
+                        for _, cond in live
+                    ]).where(*base_conds)
+                )
+            ).one()
+            for (fid, _), n in zip(live, sums):
+                filter_counts[fid] = int(n or 0)
     total = (
         await db.execute(select(func.count(JobLead.id)).where(*conds))
     ).scalar_one()

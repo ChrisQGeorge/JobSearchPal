@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import { api, apiUrl, ApiError } from "@/lib/api";
+import { api, apiUrl, ApiError, mapWithConcurrency } from "@/lib/api";
 import {
   DOC_TYPES,
   type DocType,
@@ -58,6 +58,12 @@ export function DocumentsPanel() {
     () => new Map(jobs.map((j) => [j.id, j])),
     [jobs],
   );
+  // The filter only needs jobs that actually have documents — not one
+  // <option> per tracked job (thousands).
+  const jobsWithDocs = useMemo(() => {
+    const ids = new Set(docs.map((d) => d.tracked_job_id));
+    return jobs.filter((j) => ids.has(j.id));
+  }, [jobs, docs]);
 
   const filtered = useMemo(
     () =>
@@ -141,10 +147,10 @@ export function DocumentsPanel() {
     setBatchRunning(true);
     setBatchMsg(null);
     try {
-      const results = await Promise.allSettled(
-        targets.map((d) =>
-          api.post<GeneratedDocument>(`/api/v1/documents/${d.id}/humanize`, {}),
-        ),
+      // Capped concurrency: firing every POST at once is what exhausts
+      // the API's connection pool on a big selection.
+      const results = await mapWithConcurrency(targets, 6, (d) =>
+        api.post<GeneratedDocument>(`/api/v1/documents/${d.id}/humanize`, {}),
       );
       const ok = results.filter((r) => r.status === "fulfilled").length;
       const fail = results.length - ok;
@@ -235,7 +241,7 @@ export function DocumentsPanel() {
               }
             >
               <option value="all">All jobs</option>
-              {jobs.map((j) => (
+              {jobsWithDocs.map((j) => (
                 <option key={j.id} value={j.id}>
                   {j.title}
                   {j.organization_name ? ` · ${j.organization_name}` : ""}

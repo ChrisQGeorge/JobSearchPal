@@ -73,7 +73,9 @@ export function AnalyzeEntityDetailPanel({
       }
     }
     load();
-    const id = setInterval(load, REFRESH_MS);
+    const id = setInterval(() => {
+      if (!document.hidden) load();
+    }, REFRESH_MS);
     return () => {
       cancelled = true;
       clearInterval(id);

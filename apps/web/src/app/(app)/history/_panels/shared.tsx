@@ -185,7 +185,7 @@ export function GenericEntityPanel<T extends GenericEntity>({
         </div>
       ) : null}
 
-      {loading ? (
+      {loading && items.length === 0 ? (
         <p className="text-corp-muted text-sm">Loading...</p>
       ) : items.length === 0 && !creating ? (
         <div className="jsp-card p-5 text-corp-muted text-sm">

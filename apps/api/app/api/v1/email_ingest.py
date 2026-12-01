@@ -491,6 +491,7 @@ async def test_automation(
     password = await get_user_secret(db, user.id, ea.PROVIDER)
     if not cfg["username"] or not password:
         raise HTTPException(status_code=422, detail="Save your Gmail address and app password first.")
+    await db.commit()  # don't hold a DB connection across IMAP / SMTP
     out: dict[str, Any] = {}
     try:
         out["imap"] = {"ok": True, "detail": await asyncio.to_thread(ea.test_imap, cfg, password)}

@@ -596,7 +596,12 @@ def _score_skills(
 
     # Exact or bidirectional substring ("AWS" vs "AWS (ECS)") — indexed,
     # so a large catalog doesn't mean a loop over every term per skill.
-    index = SkillTermIndex(user_skill_terms)
+    # A prebuilt index (FitContext) is reused across a batch of jobs.
+    index = (
+        user_skill_terms
+        if isinstance(user_skill_terms, SkillTermIndex)
+        else SkillTermIndex(user_skill_terms)
+    )
 
     def _matched(term: str) -> bool:
         return index.matches(_norm(term))
@@ -859,18 +864,57 @@ async def _resolve_org_name(db: AsyncSession, org_id: Optional[int]) -> Optional
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class FitContext:
+    """Everything compute_fit_score loads that doesn't depend on the job —
+    load once with load_fit_context() when scoring many jobs (it used to
+    re-read prefs, criteria and the whole skill catalog per job)."""
+    prefs: Optional[JobPreferences]
+    criteria: list[JobCriterion]
+    skills: "SkillTermIndex"
+    org_names: dict[int, str]
+
+
+async def load_fit_context(
+    db: AsyncSession, user: User, org_ids: Iterable[int] = ()
+) -> FitContext:
+    ids = {i for i in org_ids if i}
+    org_names: dict[int, str] = {}
+    if ids:
+        org_names = dict(
+            (await db.execute(
+                select(Organization.id, Organization.name).where(Organization.id.in_(ids))
+            )).all()
+        )
+    return FitContext(
+        prefs=await _load_prefs(db, user.id),
+        criteria=await _load_criteria(db, user.id),
+        skills=SkillTermIndex(await _load_user_skill_terms(db, user.id)),
+        org_names=org_names,
+    )
+
+
 async def compute_fit_score(
     db: AsyncSession,
     user: User,
     job: TrackedJob,
+    ctx: Optional[FitContext] = None,
 ) -> FitResult:
     """Compute the deterministic fit score for `job` against `user`'s
     preferences and criteria. Pure read-only — caller decides whether
-    to persist the result."""
-    prefs = await _load_prefs(db, user.id)
-    criteria = await _load_criteria(db, user.id)
-    org_name = await _resolve_org_name(db, job.organization_id)
-    user_skill_terms = await _load_user_skill_terms(db, user.id)
+    to persist the result. Pass a FitContext when scoring many jobs."""
+    if ctx is None:
+        prefs = await _load_prefs(db, user.id)
+        criteria = await _load_criteria(db, user.id)
+        org_name = await _resolve_org_name(db, job.organization_id)
+        user_skill_terms = await _load_user_skill_terms(db, user.id)
+    else:
+        prefs, criteria, user_skill_terms = ctx.prefs, ctx.criteria, ctx.skills
+        org_name = (
+            ctx.org_names.get(job.organization_id)
+            if job.organization_id in ctx.org_names
+            else await _resolve_org_name(db, job.organization_id)
+        )
 
     components: list[Component] = []
     components.append(_score_salary(job, prefs, _resolve_weight(prefs, "salary")))

@@ -7,6 +7,7 @@ them on demand from free-form typed names (Monarch Money–style merchants).
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.orm import load_only
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db, long_running
@@ -41,7 +42,13 @@ async def list_organizations(
     db: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
 ) -> list[Organization]:
-    stmt = select(Organization).where(Organization.deleted_at.is_(None))
+    # Summary columns only — full rows carry descriptions, research notes
+    # and JSON blobs, and this backs every company typeahead.
+    stmt = (
+        select(Organization)
+        .options(load_only(Organization.id, Organization.name, Organization.type))
+        .where(Organization.deleted_at.is_(None))
+    )
     if q:
         stmt = stmt.where(Organization.name.ilike(f"%{q}%"))
     if type:
@@ -467,7 +474,9 @@ async def run_org_research_pipeline(
 
     # Stage 1: pull a corpus directly via httpx (homepage + Wikipedia).
     # Two HTTP calls, no Claude. Then Stage 2 summarizes — no
-    # exploration, no recursion.
+    # exploration, no recursion. Commit first so no DB connection is held
+    # across the fetches (name / website are already loaded).
+    await db.commit()
     corpus, sources, fail_reason = await _fetch_corpus_for_org(
         obj.name, obj.website
     )

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { AnalyzeEntityDetailPanel } from "@/components/AnalyzeEntityDetailPanel";
@@ -135,7 +135,13 @@ export default function CompanionPage() {
         // every 3s until an assistant / system message lands.
         const last = d.messages[d.messages.length - 1];
         if (last && last.role === "user") {
-          timer = setTimeout(loadOnce, 3_000);
+          // Hidden tab: wait (don't refetch the whole conversation).
+          const again = () => {
+            if (cancelled) return;
+            if (document.hidden) timer = setTimeout(again, 3_000);
+            else void loadOnce();
+          };
+          timer = setTimeout(again, 3_000);
         }
       } finally {
         if (!cancelled) setLoadingDetail(false);
@@ -1260,7 +1266,12 @@ function ClaudeLoginPanel({ onAuthed }: { onAuthed: () => void }) {
   );
 }
 
-function MessageBubble({ message }: { message: ConversationMessage }) {
+// Memoized: unchanged messages keep their object identity, so typing in the
+// composer or streaming the reply no longer re-parses every earlier
+// message's markdown.
+const MessageBubble = memo(MessageBubbleImpl);
+
+function MessageBubbleImpl({ message }: { message: ConversationMessage }) {
   const isUser = message.role === "user";
   const isSystem = message.role === "system";
 

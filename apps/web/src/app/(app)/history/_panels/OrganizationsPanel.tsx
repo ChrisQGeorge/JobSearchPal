@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Paginator, usePagination } from "@/components/Paginator";
 import { api, ApiError } from "@/lib/api";
 import {
@@ -20,7 +20,9 @@ export function OrganizationsPanel() {
   const [loading, setLoading] = useState(true);
   const pager = usePagination(items, "organizations");
 
+  const seqRef = useRef(0);
   async function refresh() {
+    const seq = ++seqRef.current;
     const params = new URLSearchParams();
     if (q.trim()) params.set("q", q.trim());
     if (typeFilter) params.set("type", typeFilter);
@@ -29,22 +31,23 @@ export function OrganizationsPanel() {
     params.set("limit", "1000");
     setLoading(true);
     try {
-      setItems(await api.get<OrganizationSummary[]>(`/api/v1/organizations?${params.toString()}`));
+      const out = await api.get<OrganizationSummary[]>(`/api/v1/organizations?${params.toString()}`);
+      if (seq === seqRef.current) setItems(out); // latest request wins
     } finally {
-      setLoading(false);
+      if (seq === seqRef.current) setLoading(false);
     }
   }
 
+  // One effect for both inputs (two used to fire on mount — two
+  // 1000-row loads); typing is debounced 200 ms, the type filter isn't.
+  const lastQ = useRef(q);
   useEffect(() => {
-    refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [typeFilter]);
-
-  useEffect(() => {
-    const t = setTimeout(refresh, 200);
+    const typed = lastQ.current !== q;
+    lastQ.current = q;
+    const t = setTimeout(refresh, typed ? 200 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q]);
+  }, [typeFilter, q]);
 
   async function openEdit(summary: OrganizationSummary) {
     const full = await api.get<Organization>(`/api/v1/organizations/${summary.id}`);

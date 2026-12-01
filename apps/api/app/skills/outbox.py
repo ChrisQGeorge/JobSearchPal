@@ -37,7 +37,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 from typing import Any, Awaitable, Callable, Optional
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import load_only
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.models.documents import GeneratedDocument
@@ -473,23 +474,41 @@ async def latest_docs(db, user_id: int, job_ids: list[int]) -> dict[tuple[int, s
     version is still generating — fall back to the previous one)."""
     if not job_ids:
         return {}
+    # Pick the winners from narrow rows first (every version's full text +
+    # prompt snapshot used to be loaded), then load just those documents.
     rows = (
         await db.execute(
-            select(GeneratedDocument)
+            select(GeneratedDocument.id, GeneratedDocument.tracked_job_id, GeneratedDocument.doc_type)
             .where(
                 GeneratedDocument.user_id == user_id,
                 GeneratedDocument.tracked_job_id.in_(job_ids),
                 GeneratedDocument.deleted_at.is_(None),
                 GeneratedDocument.doc_type.in_(("resume", "cover_letter")),
+                func.length(func.trim(GeneratedDocument.content_md)) > 0,
             )
             .order_by(GeneratedDocument.version.desc(), GeneratedDocument.id.desc())
         )
-    ).scalars().all()
-    out: dict[tuple[int, str], GeneratedDocument] = {}
-    for d in rows:
-        if (d.content_md or "").strip():
-            out.setdefault((d.tracked_job_id, d.doc_type), d)
-    return out
+    ).all()
+    winners: dict[tuple[int, str], int] = {}
+    for doc_id, jid, dt in rows:
+        winners.setdefault((jid, dt), doc_id)
+    if not winners:
+        return {}
+    docs = {
+        d.id: d
+        for d in (
+            await db.execute(
+                select(GeneratedDocument)
+                .options(load_only(
+                    GeneratedDocument.id, GeneratedDocument.tracked_job_id,
+                    GeneratedDocument.doc_type, GeneratedDocument.title,
+                    GeneratedDocument.content_md,
+                ))
+                .where(GeneratedDocument.id.in_(list(winners.values())))
+            )
+        ).scalars().all()
+    }
+    return {k: docs[v] for k, v in winners.items() if v in docs}
 
 
 # ---- LinkedIn: only jobs that apply OFF LinkedIn go to Sol --------------------
@@ -527,20 +546,26 @@ async def apply_info(db, user_id: int, job_ids: list[int]) -> dict[int, dict]:
     out: dict[int, dict] = {}
     if not job_ids:
         return out
+    # Just the five keys, read in SQL — raw_payload is the whole scraped
+    # record (description included) per lead.
+    rp = JobLead.raw_payload
     leads = (
         await db.execute(
-            select(JobLead.tracked_job_id, JobLead.raw_payload).where(
-                JobLead.user_id == user_id, JobLead.tracked_job_id.in_(job_ids)
-            )
+            select(
+                JobLead.tracked_job_id,
+                rp["is_easy_apply"].as_string(), rp["easy_apply"].as_string(),
+                rp["apply_link"].as_string(), rp["application_link"].as_string(),
+                rp["apply_url"].as_string(),
+            ).where(JobLead.user_id == user_id, JobLead.tracked_job_id.in_(job_ids))
         )
     ).all()
-    for jid, raw in leads:
-        if not isinstance(raw, dict):
-            continue
+    for jid, ea1, ea2, l1, l2, l3 in leads:
+        if all(v is None for v in (ea1, ea2, l1, l2, l3)):
+            continue  # no record (or none of these keys): event fallback below
         cur = out.setdefault(jid, {"easy_apply": False, "apply_link": None})
-        if raw.get("is_easy_apply") in _TRUE or raw.get("easy_apply") in _TRUE:
+        if ea1 in _TRUE or ea2 in _TRUE:
             cur["easy_apply"] = True
-        link = _external(raw.get("apply_link") or raw.get("application_link") or raw.get("apply_url"))
+        link = _external(l1 or l2 or l3)
         cur["apply_link"] = cur["apply_link"] or link
     missing = [j for j in job_ids if j not in out]
     if missing:
@@ -671,8 +696,29 @@ async def _housekeeping(db, user_id: int, cfg: dict) -> None:
 
 
 async def _gather(db, user_id: int) -> list[Item]:
+    # Only rows that can still need a write: not yet withdrawn and either
+    # unpushed or not yet acted on by Sol (docs may have changed), or
+    # withdrawn after pushing with withdrawn.json not yet written.
+    # Everything else is settled history and is never touched again.
     obs = (
-        await db.execute(select(OutboxJob).where(OutboxJob.user_id == user_id).order_by(OutboxJob.id))
+        await db.execute(
+            select(OutboxJob)
+            .where(
+                OutboxJob.user_id == user_id,
+                or_(
+                    and_(
+                        OutboxJob.withdrawn_at.is_(None),
+                        or_(OutboxJob.published_at.is_(None), OutboxJob.sol_status.is_(None)),
+                    ),
+                    and_(
+                        OutboxJob.withdrawn_at.is_not(None),
+                        OutboxJob.published_at.is_not(None),
+                        OutboxJob.withdrawn_published_at.is_(None),
+                    ),
+                ),
+            )
+            .order_by(OutboxJob.id)
+        )
     ).scalars().all()
     job_ids = [o.tracked_job_id for o in obs if o.tracked_job_id]
     jobs = {

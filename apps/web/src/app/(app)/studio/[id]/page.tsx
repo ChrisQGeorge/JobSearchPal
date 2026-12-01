@@ -300,7 +300,7 @@ export default function DocumentEditorPage({
     if (status !== "generating") return;
     if (dirty) return;
     const handle = setInterval(() => {
-      load();
+      if (!document.hidden) load();
     }, 2000);
     return () => clearInterval(handle);
     // eslint-disable-next-line react-hooks/exhaustive-deps

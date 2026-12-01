@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   downloadExcelTemplate,
   downloadQueueTemplate,
@@ -226,6 +226,9 @@ export default function JobTrackerPage() {
   // Free-text search — applied client-side so the backend doesn't have to
   // implement full-text. Matches title, organization name, location, notes.
   const [search, setSearch] = useState("");
+  // The input stays instant; re-filtering thousands of rows follows at
+  // React's lower priority (useDeferredValue) instead of on every key.
+  const deferredSearch = useDeferredValue(search);
   // Document-presence filter. Tri-state per doc type:
   //   "any"  — don't filter on this doc type
   //   "with" — only show jobs that have this doc type
@@ -395,7 +398,7 @@ export default function JobTrackerPage() {
   // Matches case-insensitively across title / org / location.
   // (TrackedJobSummary doesn't carry notes — that's full TrackedJob only.)
   const visibleItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     let arr = q
       ? items.filter((j) => {
           if (j.title?.toLowerCase().includes(q)) return true;
@@ -484,7 +487,7 @@ export default function JobTrackerPage() {
       });
     }
     return arr;
-  }, [items, search, sortKey, sortDir, resumeFilter, coverFilter, colFilters]);
+  }, [items, deferredSearch, sortKey, sortDir, resumeFilter, coverFilter, colFilters]);
 
   // Pagination layered on top of filter+search+sort. Page-size choice
   // persists per-page via localStorage (jsp:paginate:jobs). The
@@ -493,6 +496,16 @@ export default function JobTrackerPage() {
   // what they actually see.
   const pager = usePagination(visibleItems, "jobs");
   const pagedItems = pager.visibleItems;
+  // md breakpoint (768 px). Starts true to match the server render; the
+  // CSS classes still hide the wrong layout until this settles.
+  const [isDesktop, setIsDesktop] = useState(true);
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 768px)");
+    const update = () => setIsDesktop(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
 
   // Status counts across the full set (unfiltered). Quick-nav to each bucket.
   // Hydrated by the consolidated `/tracker-view` call in refresh() above —
@@ -1320,6 +1333,9 @@ export default function JobTrackerPage() {
         <div className="jsp-card mt-4 overflow-hidden">
           {/* Phone layout: stacked cards instead of the 11-column table.
               Same selection set, status picker, and pagination. */}
+          {/* Only the layout that fits is rendered — both used to be in the
+              DOM (one hidden by CSS), doubling the rows. */}
+          {!isDesktop ? (
           <ul className="md:hidden divide-y divide-corp-border">
             {pagedItems.length === 0 ? (
               <li className="p-4 text-sm text-corp-muted text-center">
@@ -1389,6 +1405,8 @@ export default function JobTrackerPage() {
               </li>
             ))}
           </ul>
+          ) : null}
+          {isDesktop ? (
           <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
@@ -1726,6 +1744,7 @@ export default function JobTrackerPage() {
             </tbody>
           </table>
           </div>
+          ) : null}
           <Paginator
             page={pager.page}
             pageSize={pager.pageSize}

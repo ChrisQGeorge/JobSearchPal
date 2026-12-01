@@ -25,7 +25,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete as sa_delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import defer, load_only
 
 log = logging.getLogger(__name__)
 
@@ -432,7 +432,9 @@ async def _compute_job_summaries(
         # Latest round outcome per job (by round_number desc, then created_at).
         latest_rounds = (
             await db.execute(
-                select(InterviewRound)
+                # Two columns only — full rows carried every round's notes
+                # and prep docs just to read the latest outcome.
+                select(InterviewRound.tracked_job_id, InterviewRound.outcome)
                 .where(
                     InterviewRound.tracked_job_id.in_(job_ids),
                     InterviewRound.deleted_at.is_(None),
@@ -443,10 +445,10 @@ async def _compute_job_summaries(
                     InterviewRound.id.desc(),
                 )
             )
-        ).scalars().all()
+        ).all()
         latest_by_job: dict[int, str] = {}
-        for r in latest_rounds:
-            latest_by_job.setdefault(r.tracked_job_id, r.outcome)
+        for tj_id, outcome in latest_rounds:
+            latest_by_job.setdefault(tj_id, outcome)
 
         # Per-job doc presence: does the user have a non-deleted resume /
         # cover_letter linked to each job? One grouped query, two booleans
@@ -2818,8 +2820,12 @@ async def recompute_all_fit_scores(
     rescored = 0
     vetoed = 0
     unknown = 0
+    # Prefs, criteria, skill catalog and org names once — not per job.
+    from app.scoring.fit import load_fit_context
+
+    ctx = await load_fit_context(db, user, {j.organization_id for j in rows})
     for job in rows:
-        result = await compute_fit_score(db, user, job)
+        result = await compute_fit_score(db, user, job, ctx)
         apply_fit_score_to_job(job, result)
         if result.vetoed:
             vetoed += 1
@@ -3212,8 +3218,11 @@ async def _direct_fetch_page(url: str) -> tuple[str, str, Optional[str]]:
     except Exception as exc:  # pragma: no cover  (defensive)
         return "", "", f"{type(exc).__name__}: {exc}"
 
-    body = extract_relevant_html(url, raw_html)
-    md = html_to_md(body)
+    # Parsing a 200 KB–1 MB page (html.parser + html2text) is seconds of
+    # pure-Python CPU — run it off the event loop so pages stay responsive.
+    md = await asyncio.to_thread(
+        lambda: html_to_md(extract_relevant_html(url, raw_html))
+    )
     if not md or len(md.strip()) < _PAGE_TEXT_MIN:
         # Even a JS shell can carry a complete JSON-LD JobPosting in the
         # head — hand the raw HTML back so the deterministic layer gets
@@ -4014,7 +4023,11 @@ def _companion_task_to_row(task: dict) -> ActivityRowOut:
     )
 
 
-def _fetch_queue_to_row(item: JobFetchQueue) -> ActivityRowOut:
+def _fetch_queue_to_row(item: JobFetchQueue, payload: Optional[dict] = None) -> ActivityRowOut:
+    """`payload`: the two keys this needs (prefetched, tracked_job_id) when
+    the caller deferred the (often huge) payload column; else read it."""
+    if payload is None:
+        payload = item.payload if isinstance(item.payload, dict) else {}
     # Post-migration-0012, `kind` discriminates between fetch / score /
     # tailor / humanize / ... — older rows carry NULL and mean fetch.
     kind = item.kind or "fetch"
@@ -4024,16 +4037,16 @@ def _fetch_queue_to_row(item: JobFetchQueue) -> ActivityRowOut:
         label = item.label
     elif kind == "fetch":
         label = item.url or "(no url)"
-    elif isinstance(item.payload, dict) and item.payload.get("tracked_job_id"):
-        label = f"{kind}: job #{item.payload['tracked_job_id']}"
+    elif payload.get("tracked_job_id"):
+        label = f"{kind}: job #{payload['tracked_job_id']}"
     else:
         label = f"{kind} #{item.id}"
     # For non-fetch kinds, surface the tracked_job_id from the payload so
     # the UI can still deep-link the row. Fetch rows already expose it via
     # `created_tracked_job_id`.
     related_tracked_job_id = item.created_tracked_job_id
-    if related_tracked_job_id is None and isinstance(item.payload, dict):
-        tj = item.payload.get("tracked_job_id")
+    if related_tracked_job_id is None:
+        tj = payload.get("tracked_job_id")
         if isinstance(tj, int):
             related_tracked_job_id = tj
 
@@ -4046,9 +4059,7 @@ def _fetch_queue_to_row(item: JobFetchQueue) -> ActivityRowOut:
         "fetch": "fetch",
         "score": "jd_analyze",
     }
-    is_bd_build = kind == "fetch" and isinstance(item.payload, dict) and bool(
-        item.payload.get("prefetched")
-    )
+    is_bd_build = kind == "fetch" and bool(payload.get("prefetched"))
     bus_source = "bd_build" if is_bd_build else _SOURCE_FOR_KIND.get(kind, kind)
     task = _bus.get_task(bus_source, f"queue:{item.id}")
     last_text = task.get("last_text") if task else None
@@ -4192,16 +4203,30 @@ async def list_activity(
     offset = page * page_size
     want = min(offset + page_size, 20_000)
     activity_at = func.coalesce(JobFetchQueue.last_attempt_at, JobFetchQueue.created_at)
+    # payload / result can be tens of KB per task (whole prompts); the row
+    # only needs two payload keys, read in SQL.
+    _tj = JobFetchQueue.payload["tracked_job_id"].as_string()
     fetch_rows = [
-        _fetch_queue_to_row(i)
-        for i in (
+        _fetch_queue_to_row(
+            i,
+            {
+                "prefetched": pre,
+                "tracked_job_id": int(tj) if tj is not None and str(tj).isdigit() else None,
+            },
+        )
+        for i, pre, tj in (
             await db.execute(
-                select(JobFetchQueue)
+                select(JobFetchQueue, JobFetchQueue.payload["prefetched"].as_string(), _tj)
+                .options(
+                    defer(JobFetchQueue.payload),
+                    defer(JobFetchQueue.result),
+                    defer(JobFetchQueue.desired_notes),
+                )
                 .where(*conds)
                 .order_by(activity_at.desc(), JobFetchQueue.id.desc())
                 .limit(want)
             )
-        ).scalars().all()
+        ).all()
     ]
 
     count_rows = (

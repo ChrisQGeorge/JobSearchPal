@@ -39,6 +39,27 @@ export function FetchQueuePanel({ onJobCreated }: Props) {
   // 20 parallel refreshes on the parent — which is exactly what was
   // pushing the tracker page into pool-timeout territory.
   const isFirstPollRef = useRef(true);
+  // The parent's callback lives in a ref: the tracker passes a new
+  // function every render, and keying `refresh` on it re-created the poll
+  // (and fired an immediate GET) on every keystroke / click there.
+  const onJobCreatedRef = useRef(onJobCreated);
+  onJobCreatedRef.current = onJobCreated;
+  // Completions are coalesced: at most one parent reload per 4 s, however
+  // many items finish (each reload refetches the whole tracker).
+  const notifyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const notifyParent = useCallback(() => {
+    if (notifyTimer.current) return;
+    notifyTimer.current = setTimeout(() => {
+      notifyTimer.current = null;
+      onJobCreatedRef.current?.();
+    }, 4000);
+  }, []);
+  useEffect(
+    () => () => {
+      if (notifyTimer.current) clearTimeout(notifyTimer.current);
+    },
+    [],
+  );
 
   const refresh = useCallback(async () => {
     try {
@@ -55,7 +76,7 @@ export function FetchQueuePanel({ onJobCreated }: Props) {
         for (const it of data) {
           if (it.state === "done" && !seenDoneIds.current.has(it.id)) {
             seenDoneIds.current.add(it.id);
-            onJobCreated?.();
+            notifyParent();
           }
         }
       }
@@ -64,7 +85,7 @@ export function FetchQueuePanel({ onJobCreated }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [onJobCreated]);
+  }, [notifyParent]);
 
   // Adaptive poll: 3s only while something is actually processing; a
   // merely-queued backlog drains one task at a time so 15s is plenty;
@@ -77,6 +98,7 @@ export function FetchQueuePanel({ onJobCreated }: Props) {
     refresh();
     const ms = hasProcessing ? 3000 : hasQueued ? 15000 : 30000;
     const interval = setInterval(() => {
+      if (document.hidden) return; // nobody's looking — skip this tick
       if (hasProcessing || hasQueued || expanded) refresh();
     }, ms);
     return () => clearInterval(interval);

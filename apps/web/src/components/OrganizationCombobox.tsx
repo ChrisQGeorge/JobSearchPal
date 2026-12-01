@@ -48,8 +48,10 @@ export function OrganizationCombobox({
       setLabel("");
       return;
     }
+    // Cached: only the name is needed, and the job page loads this same
+    // org for its research panel.
     api
-      .get<OrganizationSummary>(`/api/v1/organizations/${value}`)
+      .cached<OrganizationSummary>(`/api/v1/organizations/${value}`, 60_000)
       .then((o) => {
         if (!cancelled) setLabel(o.name);
       })

@@ -7,6 +7,7 @@ follow per-job links. Public, no auth, no rate-limit hassle for normal
 polling cadences. Slug examples: airbnb, stripe, doordash."""
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 
@@ -36,6 +37,12 @@ async def fetch(slug_or_url: str) -> list[dict[str, Any]]:
     payload = await http_get_json(url)
     if not isinstance(payload, dict):
         return []
+    # ?content=true returns every job's full HTML; converting it all is
+    # seconds of pure-Python CPU — map off the event loop.
+    return await asyncio.to_thread(_map_jobs, payload, slug)
+
+
+def _map_jobs(payload: dict, slug: str) -> list[dict[str, Any]]:
     company = _company_from_payload(payload, slug)
     out: list[dict[str, Any]] = []
     for j in payload.get("jobs") or []:

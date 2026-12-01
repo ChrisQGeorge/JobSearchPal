@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { Paginator, usePagination } from "@/components/Paginator";
 import { api, ApiError } from "@/lib/api";
 import { getScoredOnly, setScoredOnly } from "@/lib/queuePrefs";
 
@@ -60,6 +61,8 @@ export function ApplyPanel() {
 
   const total = data?.total ?? 0;
   const items = data?.items ?? [];
+  // Paged: after a big lead import this queue can be thousands of rows.
+  const pager = usePagination(items, "apply-queue", 100);
   const firstId = data?.ids?.[0];
   const inProgressCount = items.filter((it) => it.status === "in_progress").length;
   const interestedCount = items.filter((it) => it.status === "interested").length;
@@ -137,7 +140,7 @@ export function ApplyPanel() {
         </div>
       ) : (
         <ul className="jsp-card divide-y divide-corp-border overflow-hidden">
-          {items.map((it, i) => {
+          {pager.visibleItems.map((it, i) => {
             const inProgress = it.status === "in_progress";
             return (
               <li
@@ -145,7 +148,7 @@ export function ApplyPanel() {
                 className="flex items-center gap-3 py-2 px-4 hover:bg-corp-surface2"
               >
                 <span className="text-xs text-corp-muted w-8 text-right shrink-0">
-                  #{i + 1}
+                  #{(pager.pageSize === "all" ? 0 : pager.page * pager.pageSize) + i + 1}
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="text-sm truncate flex items-center gap-2">
@@ -213,6 +216,16 @@ export function ApplyPanel() {
           })}
         </ul>
       )}
+      {items.length > 0 ? (
+        <Paginator
+          page={pager.page}
+          pageSize={pager.pageSize}
+          setPage={pager.setPage}
+          setPageSize={pager.setPageSize}
+          total={pager.total}
+          totalPages={pager.totalPages}
+        />
+      ) : null}
     </>
   );
 }

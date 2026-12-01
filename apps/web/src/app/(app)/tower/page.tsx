@@ -198,13 +198,18 @@ export default function TowerPage() {
 
   useEffect(() => {
     void load();
-    const t = setInterval(() => void load(), 30_000);
+    const t = setInterval(() => {
+      if (!document.hidden) void load();
+    }, 30_000);
     return () => clearInterval(t);
   }, [load]);
 
   // Smooth SV ticker between server refreshes (server stays authoritative).
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 250);
+    // Paused while the tab is hidden — it re-renders the whole tower.
+    const t = setInterval(() => {
+      if (!document.hidden) setNow(Date.now());
+    }, 250);
     return () => clearInterval(t);
   }, []);
 

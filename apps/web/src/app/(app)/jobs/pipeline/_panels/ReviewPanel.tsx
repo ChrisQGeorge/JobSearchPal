@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { Paginator, usePagination } from "@/components/Paginator";
 import { api, ApiError } from "@/lib/api";
 import { getScoredOnly, setScoredOnly } from "@/lib/queuePrefs";
 
@@ -54,6 +55,8 @@ export function ReviewPanel() {
   }, [scoredOnly]);
 
   const items = data?.items ?? [];
+  // Paged: after a big lead import this queue can be thousands of rows.
+  const pager = usePagination(items, "review-queue", 100);
   const freshCount = items.filter((it) => it.status === "to_review").length;
   const skippedCount = items.filter((it) => it.status === "reviewed").length;
   const firstId = data?.ids?.[0];
@@ -129,7 +132,7 @@ export function ReviewPanel() {
         </div>
       ) : (
         <ul className="jsp-card divide-y divide-corp-border overflow-hidden">
-          {items.map((it, i) => {
+          {pager.visibleItems.map((it, i) => {
             const isSkipped = it.status === "reviewed";
             return (
               <li
@@ -139,7 +142,7 @@ export function ReviewPanel() {
                 }`}
               >
                 <span className="text-xs text-corp-muted w-8 text-right shrink-0">
-                  #{i + 1}
+                  #{(pager.pageSize === "all" ? 0 : pager.page * pager.pageSize) + i + 1}
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="text-sm truncate flex items-center gap-2">
@@ -182,6 +185,16 @@ export function ReviewPanel() {
           })}
         </ul>
       )}
+      {items.length > 0 ? (
+        <Paginator
+          page={pager.page}
+          pageSize={pager.pageSize}
+          setPage={pager.setPage}
+          setPageSize={pager.setPageSize}
+          total={pager.total}
+          totalPages={pager.totalPages}
+        />
+      ) : null}
     </>
   );
 }

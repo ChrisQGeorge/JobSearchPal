@@ -43,12 +43,27 @@ _LANE_KEY = {"llm": "max_parallel", "build": "max_parallel_build", "jev": "max_p
 _LANE_DEFAULT = {"llm": _DEFAULT_MAX_PARALLEL, "build": 4, "jev": 4}
 
 
+_cache: tuple[float, dict] | None = None
+
+
 def _read() -> dict:
+    """Parsed settings, cached on the file's mtime — the worker asks for
+    lane limits several times a second, so re-reading + re-parsing the
+    file each time was wasted event-loop work. One stat() per call."""
+    global _cache
+    try:
+        mtime = _PATH.stat().st_mtime
+    except OSError:
+        return {}
+    if _cache is not None and _cache[0] == mtime:
+        return dict(_cache[1])
     try:
         data = json.loads(_PATH.read_text())
-        return data if isinstance(data, dict) else {}
+        data = data if isinstance(data, dict) else {}
     except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError):
         return {}
+    _cache = (mtime, data)
+    return dict(data)
 
 
 def get_lane_limit(lane: str) -> int:

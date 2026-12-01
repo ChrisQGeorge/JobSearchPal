@@ -30,6 +30,7 @@ run with a hard timeout, and given nothing but the HTML string.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -322,7 +323,8 @@ async def deterministic_extract(
         data = await run_generated(domain, html)
         if data is not None:
             return data, f"generated extractor ({domain})"
-    data = extract_jsonld(html)
+    # Regex over the full page + json.loads + html2text: off the event loop.
+    data = await asyncio.to_thread(extract_jsonld, html)
     if data is not None:
         return data, "schema.org JSON-LD"
     return None
