@@ -139,6 +139,30 @@ async def start_run(
     return _run_out(run, job.title)
 
 
+class BulkStartIn(BaseModel):
+    job_ids: list[int] = Field(min_length=1, max_length=200)
+    instructions: Optional[str] = Field(default=None, max_length=4000)
+    auto_submit: bool = False
+
+
+@router.post("/runs/bulk")
+async def start_runs_bulk(
+    payload: BulkStartIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    """Queue a run for each job (in the order given). Runs go one at a time;
+    jobs that already have a queued/live run, or no URL, are skipped with
+    the reason."""
+    queued, skipped = [], []
+    for jid in dict.fromkeys(payload.job_ids):
+        try:
+            r = await start_run(jid, StartIn(instructions=payload.instructions, auto_submit=payload.auto_submit),
+                                db=db, user=user)
+            queued.append(r["id"])
+        except HTTPException as exc:
+            skipped.append({"job_id": jid, "reason": exc.detail})
+    return {"queued": queued, "skipped": skipped}
+
+
 @router.get("/runs")
 async def list_runs(
     limit: int = 50, job_id: Optional[int] = None,

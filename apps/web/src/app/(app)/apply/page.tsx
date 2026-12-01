@@ -86,6 +86,24 @@ function AutoApplyPage() {
   const [tab, setTab] = useState<Tab>("runs");
   const [runs, setRuns] = useState<Run[]>([]);
   const [selected, setSelected] = useState<number | null>(Number(params.get("run")) || null);
+  const [showQueue, setShowQueue] = useState(true);
+  useEffect(() => {
+    try {
+      setShowQueue(window.localStorage.getItem("jsp:autoapply:queue") !== "0");
+    } catch {
+      /* storage blocked */
+    }
+  }, []);
+  function toggleQueue() {
+    setShowQueue((v) => {
+      try {
+        window.localStorage.setItem("jsp:autoapply:queue", v ? "0" : "1");
+      } catch {
+        /* storage blocked */
+      }
+      return !v;
+    });
+  }
 
   const loadRuns = useCallback(async () => {
     try {
@@ -116,7 +134,19 @@ function AutoApplyPage() {
       title="Auto Apply"
       subtitle="An agent applies for you in a real browser. Watch it, answer its questions, approve the submit."
     >
-      <BrowserPanel />
+      <div className={`grid gap-4 ${showQueue ? "xl:grid-cols-[minmax(0,1fr)_360px]" : ""}`}>
+        <BrowserPanel queueShown={showQueue} onToggleQueue={toggleQueue} />
+        {showQueue ? (
+          <QueuePanel
+            runs={runs}
+            onQueued={(ids) => {
+              void loadRuns();
+              if (ids.length) setSelected(ids[0]);
+              setTab("runs");
+            }}
+          />
+        ) : null}
+      </div>
 
       <div className="flex gap-1 mt-4 mb-3 border-b border-corp-border overflow-x-auto whitespace-nowrap">
         {(
@@ -144,7 +174,8 @@ function AutoApplyPage() {
           <div className="jsp-card p-2 space-y-1 max-h-[70vh] overflow-y-auto">
             {runs.length === 0 ? (
               <p className="text-xs text-corp-muted p-2">
-                No runs yet. Open a job and click <strong>Auto-apply</strong> to start one.
+                No runs yet. Tick jobs in the Apply queue panel and click <strong>Auto-apply selected</strong>, or use
+                the <strong>Auto-apply</strong> button on a job&apos;s page.
               </p>
             ) : null}
             {runs.map((r) => (
@@ -184,8 +215,48 @@ function AutoApplyPage() {
 
 // ---- Live browser ------------------------------------------------------------
 
-function BrowserPanel() {
+const VIEW_SIZES: [string, number][] = [["S", 420], ["M", 620], ["L", 860]];
+
+function BrowserPanel({ queueShown, onToggleQueue }: { queueShown: boolean; onToggleQueue: () => void }) {
   const [status, setStatus] = useState<BrowserStatus | null>(null);
+  // Live view height (px), remembered. Drag the bar under the view, pick a
+  // preset, or go full screen. Width follows the page (hide the queue panel
+  // for a wider view).
+  const [height, setHeight] = useState(620);
+  const [dragging, setDragging] = useState(false);
+  const frameBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    try {
+      const h = Number(window.localStorage.getItem("jsp:autoapply:viewHeight"));
+      if (h >= 240 && h <= 2000) setHeight(h);
+    } catch {
+      /* storage blocked */
+    }
+  }, []);
+  function saveHeight(h: number) {
+    const clamped = Math.max(240, Math.min(2000, Math.round(h)));
+    setHeight(clamped);
+    try {
+      window.localStorage.setItem("jsp:autoapply:viewHeight", String(clamped));
+    } catch {
+      /* storage blocked */
+    }
+  }
+  function startDrag(e: React.PointerEvent) {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = height;
+    setDragging(true); // the iframe would swallow pointer events mid-drag
+    const move = (ev: PointerEvent) => setHeight(Math.max(240, Math.min(2000, startH + ev.clientY - startY)));
+    const up = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setDragging(false);
+      saveHeight(startH + ev.clientY - startY);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
   const [show, setShow] = useState(true);
   const [control, setControl] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -271,6 +342,30 @@ function BrowserPanel() {
         <button className="jsp-btn-ghost text-xs" onClick={reset} title="Close extra tabs (only when no run is live)">
           Reset tabs
         </button>
+        {show ? (
+          <span className="flex items-center gap-0.5">
+            {VIEW_SIZES.map(([label, h]) => (
+              <button
+                key={label}
+                className={`jsp-btn-ghost text-[11px] px-1.5 ${Math.abs(height - h) < 30 ? "text-corp-accent" : ""}`}
+                onClick={() => saveHeight(h)}
+                title={`${h}px tall`}
+              >
+                {label}
+              </button>
+            ))}
+            <button
+              className="jsp-btn-ghost text-[11px] px-1.5"
+              onClick={() => frameBox.current?.requestFullscreen?.()}
+              title="Full screen (Esc to exit)"
+            >
+              ⛶
+            </button>
+          </span>
+        ) : null}
+        <button className="jsp-btn-ghost text-xs" onClick={onToggleQueue}>
+          {queueShown ? "Hide queue" : "Show queue"}
+        </button>
         <button className="jsp-btn-ghost text-xs" onClick={toggleShow}>
           {show ? "Hide view" : "Show view"}
         </button>
@@ -291,8 +386,23 @@ function BrowserPanel() {
         </div>
       ) : null}
       {show ? (
-        <div className="relative w-full bg-black rounded overflow-hidden" style={{ aspectRatio: "16 / 10" }}>
-          <iframe key={String(control)} src={src} title="Auto-apply browser" className="absolute inset-0 w-full h-full border-0" />
+        <div>
+          <div ref={frameBox} className="relative w-full bg-black rounded-t overflow-hidden" style={{ height }}>
+            <iframe
+              key={String(control)}
+              src={src}
+              title="Auto-apply browser"
+              className="absolute inset-0 w-full h-full border-0"
+              style={{ pointerEvents: dragging ? "none" : undefined }}
+            />
+          </div>
+          <div
+            onPointerDown={startDrag}
+            className="h-3 rounded-b bg-corp-surface2 hover:bg-corp-accent/30 cursor-ns-resize flex items-center justify-center select-none"
+            title="Drag to resize"
+          >
+            <span className="block w-10 h-0.5 rounded bg-corp-muted" />
+          </div>
         </div>
       ) : null}
       <p className="text-[11px] text-corp-muted">
@@ -301,6 +411,188 @@ function BrowserPanel() {
         the model never sees them.
       </p>
     </section>
+  );
+}
+
+// ---- Apply queue (pick jobs to auto-apply) ------------------------------------------
+
+type QueueItem = {
+  id: number;
+  title: string;
+  organization_name: string | null;
+  location: string | null;
+  status: string;
+  fit_score: number | null;
+  has_resume?: boolean;
+  has_cover_letter?: boolean;
+};
+
+function QueuePanel({ runs, onQueued }: { runs: Run[]; onQueued: (runIds: number[]) => void }) {
+  const [items, setItems] = useState<QueueItem[] | null>(null);
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const [instructions, setInstructions] = useState("");
+  const [autoSubmit, setAutoSubmit] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const q = await api.get<{ items: QueueItem[] }>("/api/v1/jobs/apply-queue");
+      setItems(q.items);
+    } catch {
+      setItems([]);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // Latest run per job, to show what's already queued / done.
+  const latestRun = new Map<number, Run>();
+  for (const r of runs) if (!latestRun.has(r.job_id)) latestRun.set(r.job_id, r);
+  const busyJob = (id: number) => {
+    const r = latestRun.get(id);
+    return !!r && LIVE.has(r.state);
+  };
+
+  const q = filter.trim().toLowerCase();
+  const shown = (items ?? []).filter(
+    (it) => !q || `${it.title} ${it.organization_name ?? ""}`.toLowerCase().includes(q),
+  );
+  const selectable = shown.filter((it) => !busyJob(it.id));
+
+  function toggle(id: number) {
+    setPicked((p) => {
+      const n = new Set(p);
+      if (n.has(id)) n.delete(id);
+      else n.add(id);
+      return n;
+    });
+  }
+
+  async function start() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      // Keep the queue's order (in-progress first, then ready docs first).
+      const ids = (items ?? []).filter((it) => picked.has(it.id)).map((it) => it.id);
+      const out = await api.post<{ queued: number[]; skipped: { job_id: number; reason: string }[] }>(
+        "/api/v1/autoapply/runs/bulk",
+        { job_ids: ids, instructions: instructions.trim() || null, auto_submit: autoSubmit },
+      );
+      setPicked(new Set());
+      setMsg(
+        `Queued ${out.queued.length} run(s) — they go one at a time.` +
+          (out.skipped.length ? ` Skipped ${out.skipped.length}: ${[...new Set(out.skipped.map((s) => s.reason))].join(" / ")}` : ""),
+      );
+      onQueued(out.queued);
+    } catch (e) {
+      setMsg(errText(e, "Couldn't queue the runs."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <aside className="jsp-card p-3 space-y-2 flex flex-col min-h-0 xl:max-h-[calc(100vh-8rem)] xl:sticky xl:top-4">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium flex-1">Apply queue</span>
+        <button className="jsp-btn-ghost text-[11px]" onClick={() => void load()}>
+          Refresh
+        </button>
+      </div>
+      <p className="text-[11px] text-corp-muted">
+        Jobs marked <em>Interested</em> or <em>In progress</em>. Tick the ones the agent should apply to.
+      </p>
+      <input
+        className="jsp-input text-xs"
+        placeholder="Filter by title or company"
+        value={filter}
+        onChange={(e) => setFilter(e.target.value)}
+      />
+      <div className="flex items-center gap-2 text-[11px] text-corp-muted">
+        <button
+          className="hover:text-corp-accent underline"
+          onClick={() => setPicked(new Set(selectable.map((it) => it.id)))}
+          disabled={selectable.length === 0}
+        >
+          Select all{q ? " shown" : ""} ({selectable.length})
+        </button>
+        {picked.size ? (
+          <button className="hover:text-corp-accent underline" onClick={() => setPicked(new Set())}>
+            Clear ({picked.size})
+          </button>
+        ) : null}
+      </div>
+      <div className="flex-1 min-h-[160px] max-h-[50vh] xl:max-h-none overflow-y-auto space-y-0.5 -mx-1">
+        {items === null ? <p className="text-xs text-corp-muted px-1">Loading…</p> : null}
+        {items && shown.length === 0 ? (
+          <p className="text-xs text-corp-muted px-1">
+            {items.length === 0 ? "Nothing in the apply queue — mark jobs Interested first." : "No matches."}
+          </p>
+        ) : null}
+        {shown.map((it) => {
+          const r = latestRun.get(it.id);
+          const locked = busyJob(it.id);
+          return (
+            <label
+              key={it.id}
+              className={`flex items-start gap-2 px-1 py-1 rounded text-xs ${locked ? "opacity-60" : "hover:bg-corp-surface2 cursor-pointer"}`}
+            >
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                disabled={locked}
+                checked={picked.has(it.id)}
+                onChange={() => toggle(it.id)}
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">
+                  <Link href={`/jobs/${it.id}`} className="hover:text-corp-accent" onClick={(e) => e.stopPropagation()}>
+                    {it.title}
+                  </Link>
+                </span>
+                <span className="block truncate text-corp-muted">
+                  {it.organization_name ?? "—"}
+                  {it.fit_score != null ? ` · fit ${it.fit_score}` : ""}
+                  {it.status === "in_progress" ? " · in progress" : ""}
+                </span>
+                <span className="flex gap-1 mt-0.5 flex-wrap">
+                  {it.has_resume === false ? (
+                    <span className="text-[10px] px-1 rounded border border-amber-500/40 text-amber-300" title="No tailored resume — the agent has nothing to upload">
+                      no resume
+                    </span>
+                  ) : null}
+                  {r ? (
+                    <span className={`text-[10px] px-1 rounded border ${STATE_STYLE[r.state]}`}>
+                      auto-apply: {r.state.replace("_", " ")}
+                    </span>
+                  ) : null}
+                </span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <textarea
+        className="jsp-input text-xs min-h-[48px]"
+        placeholder="Instructions for these runs (optional)"
+        value={instructions}
+        onChange={(e) => setInstructions(e.target.value)}
+      />
+      <label className="flex items-start gap-2 text-[11px]">
+        <input type="checkbox" className="mt-0.5" checked={autoSubmit} onChange={(e) => setAutoSubmit(e.target.checked)} />
+        <span>
+          Submit without asking me
+          <span className="block text-corp-muted">Off: each run stops for your approval before the final submit.</span>
+        </span>
+      </label>
+      <button className="jsp-btn-primary text-sm" disabled={busy || picked.size === 0} onClick={start}>
+        {busy ? "Queuing…" : `Auto-apply selected (${picked.size})`}
+      </button>
+      {msg ? <div className="text-[11px] text-corp-muted">{msg}</div> : null}
+    </aside>
   );
 }
 
