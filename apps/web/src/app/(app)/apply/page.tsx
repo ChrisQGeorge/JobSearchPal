@@ -95,6 +95,7 @@ type Skill = { id: number; domain: string; content_md: string; updated_by: strin
 type QA = { id: number; question: string; answer: string; source: string };
 
 const LIVE = new Set(["queued", "running", "awaiting_user"]);
+const HIST_PAGE = 50; // finished runs per page
 const STATE_STYLE: Record<string, string> = {
   queued: "border-corp-border text-corp-muted",
   running: "border-corp-accent/50 text-corp-accent",
@@ -151,21 +152,36 @@ function AutoApplyPage() {
 
   const [listErr, setListErr] = useState<string | null>(null);
   const [runner, setRunner] = useState<RunnerStatus | null>(null);
+  // Live runs always come back in full; finished runs are paged.
+  const [histPage, setHistPage] = useState(0);
+  const [hasOlder, setHasOlder] = useState(false);
   const loadRuns = useCallback(async () => {
     try {
-      const [r, st] = await Promise.all([
-        api.get<Run[]>("/api/v1/autoapply/runs?limit=50"),
+      const [all, st] = await Promise.all([
+        // one extra row tells us whether an older page exists
+        api.get<Run[]>(`/api/v1/autoapply/runs?limit=${HIST_PAGE + 1}&offset=${histPage * HIST_PAGE}`),
         api.get<RunnerStatus>("/api/v1/autoapply/runner").catch(() => null),
       ]);
+      const done = all.filter((x) => !LIVE.has(x.state));
+      setHasOlder(done.length > HIST_PAGE);
+      const extra = done.length > HIST_PAGE ? done[HIST_PAGE].id : null;
+      const r = extra == null ? all : all.filter((x) => x.id !== extra);
       setRuns(r);
       setRunner(st);
       setListErr(null);
-      setSelected((cur) => cur ?? r.find((x) => LIVE.has(x.state))?.id ?? r[0]?.id ?? null);
+      setSelected(
+        (cur) =>
+          cur ??
+          r.find((x) => x.state === "running" || x.state === "awaiting_user")?.id ??
+          r.find((x) => LIVE.has(x.state))?.id ??
+          r[0]?.id ??
+          null,
+      );
     } catch (e) {
       // Don't silently keep showing stale states.
       setListErr(errText(e, "Couldn't refresh the runs."));
     }
-  }, []);
+  }, [histPage]);
 
   useEffect(() => {
     void loadRuns();
@@ -181,6 +197,15 @@ function AutoApplyPage() {
     return () => clearInterval(t);
   }, [anyLive, loadRuns]);
   const waiting = runs.filter((r) => r.state === "awaiting_user" && r.pending_question);
+  // In progress first, then the queue in the order it will run (oldest
+  // first), then finished runs newest first.
+  const rank = (s: string) => (s === "running" || s === "awaiting_user" ? 0 : s === "queued" ? 1 : 2);
+  const shownRuns = [...runs].sort((a, b) => {
+    const d = rank(a.state) - rank(b.state);
+    if (d) return d;
+    return rank(a.state) === 1 ? a.id - b.id : b.id - a.id;
+  });
+  const queuedCount = runs.filter((r) => r.state === "queued").length;
 
   return (
     <PageShell
@@ -244,7 +269,12 @@ function AutoApplyPage() {
                 the <strong>Auto-apply</strong> button on a job&apos;s page.
               </p>
             ) : null}
-            {runs.map((r) => (
+            {queuedCount ? (
+              <p className="text-[10px] uppercase tracking-wider text-corp-muted px-2 pt-1">
+                {queuedCount} queued · runs one at a time, top first
+              </p>
+            ) : null}
+            {shownRuns.map((r) => (
               <button
                 key={r.id}
                 onClick={() => setSelected(r.id)}
@@ -264,6 +294,27 @@ function AutoApplyPage() {
                 </div>
               </button>
             ))}
+            {histPage > 0 || hasOlder ? (
+              <div className="flex items-center justify-between gap-2 px-2 pt-2 border-t border-corp-border text-[11px]">
+                <button
+                  className="jsp-btn-ghost text-[11px] disabled:opacity-40"
+                  disabled={histPage === 0}
+                  onClick={() => setHistPage((p) => Math.max(0, p - 1))}
+                >
+                  ← Newer
+                </button>
+                <span className="text-corp-muted">
+                  Finished {histPage * HIST_PAGE + 1}–{histPage * HIST_PAGE + shownRuns.filter((x) => !LIVE.has(x.state)).length}
+                </span>
+                <button
+                  className="jsp-btn-ghost text-[11px] disabled:opacity-40"
+                  disabled={!hasOlder}
+                  onClick={() => setHistPage((p) => p + 1)}
+                >
+                  Older →
+                </button>
+              </div>
+            ) : null}
           </div>
           {selected ? (
             <RunPanel key={selected} runId={selected} onChanged={loadRuns} />

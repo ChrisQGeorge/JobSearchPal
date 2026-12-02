@@ -165,20 +165,31 @@ async def start_runs_bulk(
 
 @router.get("/runs")
 async def list_runs(
-    limit: int = 50, job_id: Optional[int] = None,
+    limit: int = 50, offset: int = 0, job_id: Optional[int] = None,
     db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
 ) -> list[dict]:
-    stmt = (
-        select(ApplyRun, TrackedJob.title, Organization.name)
-        .join(TrackedJob, TrackedJob.id == ApplyRun.tracked_job_id)
-        .outerjoin(Organization, Organization.id == TrackedJob.organization_id)
-        .where(ApplyRun.user_id == user.id)
-        .order_by(ApplyRun.id.desc())
-        .limit(max(1, min(limit, 200)))
-    )
-    if job_id is not None:
-        stmt = stmt.where(ApplyRun.tracked_job_id == job_id)
-    return [_run_out(r, t, c) for r, t, c in (await db.execute(stmt)).all()]
+    def base():
+        stmt = (
+            select(ApplyRun, TrackedJob.title, Organization.name)
+            .join(TrackedJob, TrackedJob.id == ApplyRun.tracked_job_id)
+            .outerjoin(Organization, Organization.id == TrackedJob.organization_id)
+            .where(ApplyRun.user_id == user.id)
+            .order_by(ApplyRun.id.desc())
+        )
+        if job_id is not None:
+            stmt = stmt.where(ApplyRun.tracked_job_id == job_id)
+        return stmt
+
+    # Every live run (queued / running / waiting) is always included, with no
+    # cap — the runner works oldest-first, so with a long queue the run in
+    # progress would otherwise fall outside a newest-N window. Finished runs
+    # are paged: `limit` per page starting at `offset` (newest first).
+    live_states = ("queued", "running", "awaiting_user")
+    live = (await db.execute(base().where(ApplyRun.state.in_(live_states)))).all()
+    done = (await db.execute(
+        base().where(ApplyRun.state.not_in(live_states)).offset(max(0, offset)).limit(max(1, min(limit, 500)))
+    )).all()
+    return [_run_out(r, t, c) for r, t, c in [*live, *done]]
 
 
 @router.get("/runs/{run_id:int}")
