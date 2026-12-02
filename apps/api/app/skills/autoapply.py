@@ -104,13 +104,13 @@ INSTRUCTIONS FROM THE USER FOR THIS RUN
 {instructions_block}
 
 HOW TO WORK
-1. Call mcp__jsp__get_application_materials first. It has the applicant's contact details, names, demographics, work authorization, preferences, work history, education, certifications, languages, skills, saved answers, the text of the resume you'll upload (resume_text) and the cover letter text — read all of it; it answers most form questions.
+1. Call mcp__jsp__get_application_materials first: the applicant's contact details (email, phone, address, LinkedIn/GitHub/portfolio URLs), names, demographics, work authorization, preferences, standard answers, sign-up email and the files to upload. It also lists further sections — work_history, education, certifications, languages, skills, resume_text (the exact resume being uploaded), cover_letter_text, job_description — fetch them with mcp__jsp__get_profile_section(section, page) when a form needs them (e.g. a "My Experience" page needs work_history and education). mcp__jsp__search_profile(query) searches ALL of the saved data plus the answer bank in one call.
    NEVER make up information: no invented employers, titles, dates, degrees, numbers, links, references or answers. Facts must come from the materials, the answer bank, or the user. Deriving is fine when it follows directly (e.g. years of experience from work-history dates or a skill's years; "currently employed" from an open-ended job) — guessing is not.
 2. Open the apply URL. Read pages with browser_snapshot (cheaper and more precise than screenshots); take a screenshot only when the layout is unclear.
 3. Logins: if the site needs an account, call mcp__jsp__list_credentials with the site's host. Click the username/email field, then call mcp__jsp__type_credential(credential_id, "username"); click the password field, then type_credential(credential_id, "password"); for a one-time code use "totp_code". You never see passwords — never type one yourself and never ask the user to tell you one.
    No login for this host? If the site lets you create an account (Workday career sites on a company's own URL ask for one every time) and the materials say signup_account.available, call mcp__jsp__create_site_account(host) — it returns a credential for this exact host using the user's standard sign-up email and password. Fill the sign-up form with type_credential (email → "username"; password AND confirm-password fields → "password", clicking each field first), plus name fields from the materials, accept the required terms, and submit. If the site already has an account for that email, use "Sign in" with the same credential instead (and "Forgot password" only via ask_user). Email verification you can't complete: ask the user (in_browser=true). If no sign-up account is set up, ask the user.
 4. LinkedIn "Easy Apply" or external redirects: follow the posting to wherever the real application form is.
-5. Fill every field truthfully. Before asking the user anything, really look: re-read the relevant materials section, and call mcp__jsp__recall_answers with two or three different phrasings of the question (key words, synonyms). Map the saved fact onto the form's wording and options (e.g. a saved "No" to "Will you require sponsorship?" answers "Do you need visa sponsorship now or in the future?"). Only when the answer genuinely isn't in the saved data — and the field is required — ask the user; batch several missing answers into one question when you can. Optional fields with no saved information: leave blank. Save answers the user gives you with remember_answer only if they told you to, or if they are plainly reusable facts.
+5. Fill every field truthfully. Before asking the user anything, ALWAYS search first: mcp__jsp__search_profile with the key words (and a synonym or two — e.g. "email", "linkedin", "disability", the company name for "have you worked here before"), the relevant section via get_profile_section, and mcp__jsp__recall_answers. "Have you worked at X before?" is answered by work_history (no entry for X → No). Map the saved fact onto the form's wording and options (e.g. a saved "No" to "Will you require sponsorship?" answers "Do you need visa sponsorship now or in the future?"). Only when the answer genuinely isn't in the saved data — and the field is required — ask the user; batch several missing answers into one question when you can. Optional fields with no saved information: leave blank. Save answers the user gives you with remember_answer only if they told you to, or if they are plainly reusable facts.
 6. Demographic / EEO / veteran / disability / age questions: answer from materials.demographics (map the stored value to the closest option the form offers). Where a field is missing or says "decline to answer", choose the form's "decline / prefer not to say" option. Never infer demographics from names or anything else.
 7. Upload the resume (and cover letter where there's a slot) with browser_file_upload using the paths above. Paste the cover letter text into text boxes that ask for one.
    "Autofill / fill from resume" options: use them — they save time — but NEVER trust the result. Resume parsers routinely swap job titles and employers, mangle or shift dates, merge or split roles, drop jobs, invent duplicate entries, put bullet points in the wrong role, misread degrees/schools, and mangle names, phones and addresses. After the site fills the form, go through EVERY autofilled section (snapshot each page / expand each entry) and check each field against materials.resume_text and the structured materials (work_history, education, contact, names): fix wrong values, add missing entries, delete junk or duplicate entries, and clear fields that contain text that isn't in your data. Prefer the structured materials for exact dates and names; use resume_text for descriptions. Report what you corrected with report_progress (e.g. "Autofill: fixed 2 swapped titles, removed 1 duplicate role, corrected 3 dates"). If parsing made a mess that's faster to redo, delete the parsed entries and enter them manually from the materials.
@@ -434,7 +434,7 @@ async def build_materials(db, user_id: int, job: TrackedJob, files: dict[str, st
             "location": job.location,
             "workplace": job.remote_policy,
             "posting_url": job.source_url,
-            "description": (job.job_description or "")[:20_000] or None,
+            "description": (job.job_description or "")[:100_000] or None,  # paged by get_profile_section
         },
         "contact": _pick(profile, (
             "full_name", "headline", "email", "phone", "location", "linkedin_url",
@@ -465,6 +465,124 @@ async def build_materials(db, user_id: int, job: TrackedJob, files: dict[str, st
         "resume_text": (resume.content_md if resume else None),
         "cover_letter_text": (cover.content_md if cover else None),
     }
+
+
+# ---- Serving materials to the agent in readable pieces ------------------------------
+# Claude Code spills a large MCP tool result to a file (showing only the first
+# couple of KB) — and the agent has no file tools. A full profile is 50 KB+,
+# so the agent saw only the start of the job description. Materials are
+# therefore served as a small core, plus named sections paged to a safe size,
+# plus a search across everything.
+
+CORE_KEYS = (
+    "contact", "names", "demographics", "work_authorization", "preferences",
+    "standard_answers", "signup_account", "files",
+)
+SECTION_KEYS = (
+    "work_history", "education", "certifications", "languages", "skills",
+    "resume_text", "cover_letter_text", "job_description",
+)
+PAGE_CHARS = 8000
+
+
+def _section_value(m: dict, key: str) -> Any:
+    if key == "job_description":
+        return (m.get("job") or {}).get("description")
+    return m.get(key)
+
+
+def core_materials(m: dict, apply_url: Optional[str]) -> dict:
+    core = {k: m.get(k) for k in CORE_KEYS}
+    core["job"] = {k: v for k, v in (m.get("job") or {}).items() if k != "description"}
+    core["apply_url"] = apply_url
+    more = {}
+    for k in SECTION_KEYS:
+        v = _section_value(m, k)
+        if isinstance(v, str):
+            more[k] = f"{len(v)} chars" if v else "empty"
+        elif isinstance(v, list):
+            more[k] = f"{len(v)} entries" if v else "empty"
+        else:
+            more[k] = "empty"
+    core["more_sections"] = more
+    core["how_to_get_more"] = (
+        "get_profile_section(section, page) returns any section above (long ones are paged); "
+        "search_profile(query) searches ALL of this data plus the answer bank."
+    )
+    return core
+
+
+def _pages(value: Any) -> list[Any]:
+    """Split a section into pages that each stay well under the tool-output cap."""
+    if isinstance(value, str):
+        return [value[i:i + PAGE_CHARS] for i in range(0, len(value), PAGE_CHARS)] or [""]
+    if isinstance(value, list):
+        pages, cur, size = [], [], 0
+        for item in value:
+            n = len(json.dumps(item, default=str))
+            if cur and size + n > PAGE_CHARS:
+                pages.append(cur)
+                cur, size = [], 0
+            cur.append(item)
+            size += n
+        pages.append(cur)
+        return pages
+    return [value]
+
+
+def profile_section(m: dict, key: str, page: int = 1) -> dict:
+    if key not in SECTION_KEYS and key not in CORE_KEYS:
+        return {"error": f"Unknown section {key!r}. Sections: {', '.join(SECTION_KEYS + CORE_KEYS)}"}
+    value = _section_value(m, key)
+    if value in (None, "", [], {}):
+        return {"section": key, "empty": True}
+    pages = _pages(value)
+    page = max(1, min(int(page or 1), len(pages)))
+    out = {"section": key, "page": page, "pages": len(pages)}
+    out["text" if isinstance(value, str) else "items"] = pages[page - 1]
+    if page < len(pages):
+        out["next"] = f"get_profile_section({key!r}, {page + 1})"
+    return out
+
+
+def _flatten(obj: Any, path: str = "") -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out += _flatten(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out += _flatten(v, f"{path}[{i}]")
+    elif obj not in (None, ""):
+        text = str(obj)
+        if len(text) > 300:  # long text: search it line by line
+            for n, line in enumerate(text.splitlines()):
+                if line.strip():
+                    out.append((f"{path} line {n + 1}", line.strip()))
+        else:
+            out.append((path, text))
+    return out
+
+
+def search_materials(m: dict, answers: list[dict], query: str, limit: int = 40) -> list[dict]:
+    """Every saved fact whose path or value matches the query words, best first."""
+    phrase = " ".join((query or "").lower().split())
+    words = [w for w in re.findall(r"[a-z0-9@.+]+", phrase) if len(w) > 1 or w.isdigit()]
+    if not words:
+        return []
+    data = dict(m)
+    # Question and answer as ONE entry, so a hit on the question carries its answer.
+    data["answer_bank"] = [f"Q: {x.get('question')} -> A: {x.get('answer')}" for x in answers]
+    scored = []
+    for path, value in _flatten(data):
+        hay = f"{path} {value}".lower()
+        hits = sum(1 for w in words if w in hay)
+        if phrase in hay:
+            hits += len(words) + 1  # the whole query as a phrase ranks first
+        if hits:
+            scored.append((hits, path, value))
+    scored.sort(key=lambda x: (-x[0], len(x[1])))
+    return [{"where": p, "value": v[:500]} for _, p, v in scored[:limit]]
 
 
 async def stage_files(db, user_id: int, job: TrackedJob, run_id: int) -> dict[str, str]:
@@ -821,7 +939,15 @@ async def finish_run(run_id: int, status: str, summary: str, confirmation: Optio
 
 # ---- The run itself ---------------------------------------------------------------
 
-_DISALLOWED = "Bash,Write,Edit,MultiEdit,NotebookEdit,Read,Glob,Grep,LS,WebFetch,WebSearch,Task,TodoWrite"
+# Also no arbitrary-code tool in the browser container: the agent acts
+# through page interactions only.
+_DISALLOWED = (
+    "Bash,Write,Edit,MultiEdit,NotebookEdit,Read,Glob,Grep,LS,WebFetch,WebSearch,Task,TodoWrite,"
+    "mcp__browser__browser_run_code_unsafe"
+)
+# Tool results above this get spilled to a file the agent can't read; our
+# tools page their data well below it, browser snapshots get headroom.
+MAX_MCP_OUTPUT_TOKENS = 40000
 
 
 def _compact(inp: dict) -> dict:
@@ -901,7 +1027,11 @@ async def execute(run_id: int) -> None:
             action="auto_apply",
             allowed_tools=["mcp__browser", "mcp__jsp"],
             extra_args=["--mcp-config", str(cfg_path), "--strict-mcp-config", "--disallowedTools", _DISALLOWED],
-            extra_env={"MCP_TOOL_TIMEOUT": str((ASK_TIMEOUT_SECONDS + 120) * 1000), "MCP_TIMEOUT": "60000"},
+            extra_env={
+                "MCP_TOOL_TIMEOUT": str((ASK_TIMEOUT_SECONDS + 120) * 1000),
+                "MCP_TIMEOUT": "60000",
+                "MAX_MCP_OUTPUT_TOKENS": str(MAX_MCP_OUTPUT_TOKENS),
+            },
             timeout_seconds=RUN_TIMEOUT_SECONDS,
             cwd=str(work_dir),
         ):

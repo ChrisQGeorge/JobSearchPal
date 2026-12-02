@@ -616,8 +616,14 @@ async def delete_answer(qa_id: int, db: AsyncSession = Depends(get_db), user: Us
 _S = {"type": "string"}
 AGENT_TOOLS: list[dict] = [
     {"name": "get_application_materials",
-     "description": "The applicant's contact details, names, work authorization, preferences, saved standard answers, the job, the files to upload and the cover letter text. Call this first.",
+     "description": "Call this first. The applicant's core profile: contact details (email, phone, address, profile URLs), names, demographics, work authorization, preferences, standard answers, sign-up email, the job and the files to upload — plus a list of further sections to fetch with get_profile_section.",
      "inputSchema": _obj({})},
+    {"name": "get_profile_section",
+     "description": "One section of the applicant's saved data: work_history, education, certifications, languages, skills, resume_text, cover_letter_text, job_description (or any core section). Long sections are paged — pass page=2, 3… as the reply says.",
+     "inputSchema": _obj({"section": _S, "page": {"type": "integer"}}, ["section"])},
+    {"name": "search_profile",
+     "description": "Search ALL of the applicant's saved data (contact, demographics, work history, education, skills, resume text, …) plus the answer bank for the given words. Use before asking the user anything.",
+     "inputSchema": _obj({"query": _S}, ["query"])},
     {"name": "list_credentials",
      "description": "Stored logins (id, domain, label, username — never the password). Pass the site's host (e.g. acme.wd5.myworkdayjobs.com) to get only the ones for it.",
      "inputSchema": _obj({"host": _S})},
@@ -690,7 +696,7 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
         return await aa.finish_run(run_id, status, str(a.get("summary") or ""), a.get("confirmation")), False
 
     async with Session() as db:
-        if name == "get_application_materials":
+        if name in ("get_application_materials", "get_profile_section", "search_profile"):
             run = await db.get(ApplyRun, run_id)
             job = await db.get(TrackedJob, run.tracked_job_id)
             files = {}
@@ -699,9 +705,13 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
                 for p in sorted(d.iterdir()):
                     files["cover_letter" if "Cover" in p.name else "resume"] = str(p)
             m = await aa.build_materials(db, user_id, job, files)
-            m["saved_answers"] = await aa.recall_answers(db, user_id, None)
-            m["apply_url"] = run.apply_url
-            return m, False
+            if name == "get_application_materials":
+                return aa.core_materials(m, run.apply_url), False
+            if name == "get_profile_section":
+                out = aa.profile_section(m, str(a.get("section") or ""), int(a.get("page") or 1))
+                return out, "error" in out
+            hits = aa.search_materials(m, await aa.recall_answers(db, user_id, None), str(a.get("query") or ""))
+            return (hits or f"Nothing saved matches {a.get('query')!r} — try other words or a synonym."), False
         if name == "list_credentials":
             rows = await aa.credentials_for(db, user_id, a.get("host"))
             return [{"id": c.id, "domain": c.domain, "label": c.label, "username": c.username,
