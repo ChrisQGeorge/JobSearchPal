@@ -38,6 +38,50 @@ type Run = {
 type Step = { id: number; ts: string; kind: string; payload: Record<string, unknown> | null };
 type RunDetail = Run & { steps: Step[] };
 type BrowserStatus = { reachable: boolean; connected?: boolean; error?: string; tabs?: { url: string; title: string }[] };
+type RunnerStatus = {
+  alive: boolean;
+  heartbeat_age_s: number | null;
+  current_run_id: number | null;
+  current_run?: Run;
+  queued: number;
+  last_error: string | null;
+};
+
+// One line: what the runner is doing right now, from the runner itself.
+function RunnerBar({ runner, runs, onOpen }: { runner: RunnerStatus | null; runs: Run[]; onOpen: (id: number) => void }) {
+  if (!runner) return null;
+  const cur = runner.current_run;
+  const listed = cur ? runs.find((r) => r.id === cur.id) : undefined;
+  return (
+    <div className="jsp-card px-3 py-2 mb-3 text-xs flex items-center gap-2 flex-wrap">
+      <span className={`w-2 h-2 rounded-full ${!runner.alive ? "bg-corp-danger" : cur ? "bg-green-400 animate-pulse" : "bg-corp-muted"}`} />
+      {!runner.alive ? (
+        <span className="text-corp-danger">
+          The auto-apply runner isn&apos;t responding{runner.heartbeat_age_s != null ? ` (last seen ${Math.round(runner.heartbeat_age_s)} s ago)` : ""} — restart the api container.
+        </span>
+      ) : cur ? (
+        <>
+          <span>
+            Working on run #{cur.id}: <strong>{cur.job_title ?? `Job #${cur.job_id}`}</strong> —{" "}
+            {cur.state === "awaiting_user" ? <span className="text-amber-300">waiting for you</span> : cur.state.replace("_", " ")}
+          </span>
+          <button className="jsp-btn-ghost text-[11px]" onClick={() => onOpen(cur.id)}>
+            Open
+          </button>
+          {listed && listed.state !== cur.state ? (
+            <span className="text-corp-danger">(list out of date — refreshing)</span>
+          ) : null}
+        </>
+      ) : (
+        <span className="text-corp-muted">Runner idle.</span>
+      )}
+      <span className="flex-1" />
+      <span className="text-corp-muted">{runner.queued} queued</span>
+      {runner.last_error ? <span className="text-corp-danger w-full">Last runner error: {runner.last_error}</span> : null}
+    </div>
+  );
+}
+
 type Diagnostics = {
   ok: boolean;
   checks: { name: string; ok: boolean; detail: string }[];
@@ -105,13 +149,21 @@ function AutoApplyPage() {
     });
   }
 
+  const [listErr, setListErr] = useState<string | null>(null);
+  const [runner, setRunner] = useState<RunnerStatus | null>(null);
   const loadRuns = useCallback(async () => {
     try {
-      const r = await api.get<Run[]>("/api/v1/autoapply/runs?limit=50");
+      const [r, st] = await Promise.all([
+        api.get<Run[]>("/api/v1/autoapply/runs?limit=50"),
+        api.get<RunnerStatus>("/api/v1/autoapply/runner").catch(() => null),
+      ]);
       setRuns(r);
+      setRunner(st);
+      setListErr(null);
       setSelected((cur) => cur ?? r.find((x) => LIVE.has(x.state))?.id ?? r[0]?.id ?? null);
-    } catch {
-      /* shown as empty */
+    } catch (e) {
+      // Don't silently keep showing stale states.
+      setListErr(errText(e, "Couldn't refresh the runs."));
     }
   }, []);
 
@@ -119,21 +171,35 @@ function AutoApplyPage() {
     void loadRuns();
   }, [loadRuns]);
 
-  // Keep the list fresh while anything is live (paused on hidden tabs).
-  const anyLive = runs.some((r) => LIVE.has(r.state));
+  // Keep the list fresh: every 4 s while anything is live or the runner is
+  // busy, every 15 s otherwise (paused on hidden tabs).
+  const anyLive = runs.some((r) => LIVE.has(r.state)) || !!runner?.current_run_id;
   useEffect(() => {
-    if (!anyLive) return;
     const t = setInterval(() => {
       if (!document.hidden) void loadRuns();
-    }, 5000);
+    }, anyLive ? 4000 : 15000);
     return () => clearInterval(t);
   }, [anyLive, loadRuns]);
+  const waiting = runs.filter((r) => r.state === "awaiting_user" && r.pending_question);
 
   return (
     <PageShell
       title="Auto Apply"
       subtitle="An agent applies for you in a real browser. Watch it, answer its questions, approve the submit."
     >
+      <RunnerBar runner={runner} runs={runs} onOpen={(id) => { setSelected(id); setTab("runs"); }} />
+      {listErr ? <div className="jsp-card p-2 mb-3 text-xs text-corp-danger">{listErr}</div> : null}
+      {waiting.length ? (
+        <section className="mb-4 space-y-2">
+          <h2 className="text-sm uppercase tracking-wider text-amber-300">
+            Waiting for you ({waiting.length})
+          </h2>
+          {waiting.map((r) => (
+            <QuestionCard key={`${r.id}-${r.pending_question?.length}`} run={r} showJob onDone={loadRuns} />
+          ))}
+        </section>
+      ) : null}
+
       <div className={`grid gap-4 ${showQueue ? "xl:grid-cols-[minmax(0,1fr)_360px]" : ""}`}>
         <BrowserPanel queueShown={showQueue} onToggleQueue={toggleQueue} />
         {showQueue ? (
@@ -596,6 +662,109 @@ function QueuePanel({ runs, onQueued }: { runs: Run[]; onQueued: (runIds: number
   );
 }
 
+// A pending question / submit approval from one run — used in the run view
+// and in the "Waiting for you" list at the top of the page.
+function QuestionCard({ run, onDone, showJob = false }: { run: Run; onDone: () => void | Promise<void>; showJob?: boolean }) {
+  const [answer, setAnswer] = useState("");
+  const [note, setNote] = useState("");
+  const [remember, setRemember] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  async function act(path: string, body?: unknown) {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.post(`/api/v1/autoapply/runs/${run.id}/${path}`, body);
+      setAnswer("");
+      setNote("");
+      await onDone();
+    } catch (e) {
+      setMsg(errText(e, "Request failed."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="jsp-card p-3 border-l-4 border-l-amber-500 space-y-2">
+      {showJob ? (
+        <div className="text-xs text-corp-muted">
+          Run #{run.id} ·{" "}
+          <Link href={`/jobs/${run.job_id}`} className="hover:text-corp-accent">
+            {run.job_title ?? `Job #${run.job_id}`}
+          </Link>
+          {run.company ? ` · ${run.company}` : ""}
+        </div>
+      ) : null}
+      <div className="text-sm font-medium text-amber-300">
+        {run.awaiting === "approval"
+          ? "The agent is ready to submit"
+          : run.in_browser
+            ? "The agent is stuck — step in on the browser"
+            : "The agent needs you"}
+      </div>
+      <div className="text-sm whitespace-pre-wrap">{run.pending_question}</div>
+      {run.awaiting === "approval" ? (
+        <>
+          <textarea
+            className="jsp-input text-sm min-h-[60px]"
+            placeholder="Optional note — e.g. what to change before submitting"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <div className="flex gap-2">
+            <button className="jsp-btn-primary text-sm" disabled={busy} onClick={() => act("approve", { approved: true, note })}>
+              Approve & submit
+            </button>
+            <button className="jsp-btn-ghost text-sm" disabled={busy} onClick={() => act("approve", { approved: false, note })}>
+              Don&apos;t submit
+            </button>
+          </div>
+          <p className="text-[11px] text-corp-muted">Check the filled form in the live view above before approving.</p>
+        </>
+      ) : (
+        <>
+          {run.in_browser ? (
+            <p className="text-xs text-corp-muted">
+              Turn on <strong>Take control</strong> in the live view above and get past it yourself. Your clicks,
+              choices and page changes are recorded (never what you type). Then say below what the problem was
+              and what you did — the agent continues from there, and this site gets a skill so it goes smoothly
+              next time.
+            </p>
+          ) : null}
+          <textarea
+            className="jsp-input text-sm min-h-[60px]"
+            placeholder={
+              run.in_browser
+                ? "What was wrong and what you did — e.g. “a cookie banner covered the button; I accepted it and used Apply Manually”"
+                : "Your answer"
+            }
+            value={answer}
+            onChange={(e) => setAnswer(e.target.value)}
+          />
+          <div className="flex items-center gap-3">
+            <button
+              className="jsp-btn-primary text-sm"
+              disabled={busy || !answer.trim()}
+              onClick={() => act("answer", { answer, remember: remember && !run.in_browser })}
+            >
+              Send
+            </button>
+            {!run.in_browser ? (
+              <label className="flex items-center gap-1.5 text-xs">
+                <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+                Remember this answer for future applications
+              </label>
+            ) : null}
+          </div>
+        </>
+      )}
+      {msg ? <div className="text-xs text-corp-danger">{msg}</div> : null}
+    </section>
+  );
+}
+
 // ---- One run -------------------------------------------------------------------
 
 function stepLine(s: Step): { tone: string; text: string } {
@@ -638,9 +807,6 @@ function stepLine(s: Step): { tone: string; text: string } {
 function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }) {
   const [run, setRun] = useState<Run | null>(null);
   const [steps, setSteps] = useState<Step[]>([]);
-  const [answer, setAnswer] = useState("");
-  const [remember, setRemember] = useState(true);
-  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const lastStep = useRef(0);
@@ -680,8 +846,6 @@ function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }
     setMsg(null);
     try {
       await api.post(`/api/v1/autoapply/runs/${runId}/${path}`, body);
-      setAnswer("");
-      setNote("");
       await load();
       onChanged();
     } catch (e) {
@@ -733,71 +897,13 @@ function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }
       </section>
 
       {run.state === "awaiting_user" && run.pending_question ? (
-        <section className="jsp-card p-3 border-l-4 border-l-amber-500 space-y-2">
-          <div className="text-sm font-medium text-amber-300">
-            {run.awaiting === "approval"
-              ? "The agent is ready to submit"
-              : run.in_browser
-                ? "The agent is stuck — step in on the browser"
-                : "The agent needs you"}
-          </div>
-          <div className="text-sm whitespace-pre-wrap">{run.pending_question}</div>
-          {run.awaiting === "approval" ? (
-            <>
-              <textarea
-                className="jsp-input text-sm min-h-[60px]"
-                placeholder="Optional note — e.g. what to change before submitting"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-              />
-              <div className="flex gap-2">
-                <button className="jsp-btn-primary text-sm" disabled={busy} onClick={() => act("approve", { approved: true, note })}>
-                  Approve & submit
-                </button>
-                <button className="jsp-btn-ghost text-sm" disabled={busy} onClick={() => act("approve", { approved: false, note })}>
-                  Don&apos;t submit
-                </button>
-              </div>
-              <p className="text-[11px] text-corp-muted">Check the filled form in the live view above before approving.</p>
-            </>
-          ) : (
-            <>
-              {run.in_browser ? (
-                <p className="text-xs text-corp-muted">
-                  Turn on <strong>Take control</strong> in the live view above and get past it yourself. Your clicks,
-                  choices and page changes are recorded (never what you type). Then say below what the problem was
-                  and what you did — the agent continues from there, and this site gets a skill so it goes smoothly
-                  next time.
-                </p>
-              ) : null}
-              <textarea
-                className="jsp-input text-sm min-h-[60px]"
-                placeholder={
-                  run.in_browser
-                    ? "What was wrong and what you did — e.g. “a cookie banner covered the button; I accepted it and used Apply Manually”"
-                    : "Your answer"
-                }
-                value={answer}
-                onChange={(e) => setAnswer(e.target.value)}
-              />
-              <div className="flex items-center gap-3">
-                <button
-                  className="jsp-btn-primary text-sm"
-                  disabled={busy || !answer.trim()}
-                  onClick={() => act("answer", { answer, remember: remember && !run.in_browser })}
-                >
-                  Send
-                </button>
-                {!run.in_browser ? (
-                  <label className="flex items-center gap-1.5 text-xs">
-                    <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-                    Remember this answer for future applications
-                  </label>
-                ) : null}
-              </div>
-            </>
-          )}
-        </section>
+        <QuestionCard
+          run={run}
+          onDone={async () => {
+            await load();
+            onChanged();
+          }}
+        />
       ) : null}
       {msg ? <div className="text-xs text-corp-danger">{msg}</div> : null}
 

@@ -253,6 +253,23 @@ async def cancel_run(run_id: int, db: AsyncSession = Depends(get_db), user: User
     return _run_out(r)
 
 
+@router.get("/runner")
+async def runner(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    """What the runner is doing (from the runner itself) next to what the DB
+    says about that run — a mismatch means a run is stuck in the wrong state."""
+    st = aa.runner_status()
+    if st["current_run_id"]:
+        r = await db.get(ApplyRun, st["current_run_id"])
+        if r is not None and r.user_id == user.id:
+            job = await db.get(TrackedJob, r.tracked_job_id)
+            st["current_run"] = _run_out(r, job.title if job else None)
+    queued = (
+        await db.execute(select(ApplyRun.id).where(ApplyRun.user_id == user.id, ApplyRun.state == "queued"))
+    ).all()
+    st["queued"] = len(queued)
+    return st
+
+
 @router.get("/runs/{run_id:int}/log")
 async def run_log(run_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> Response:
     """The run's full diagnostic log (JSON lines) — send this when a run

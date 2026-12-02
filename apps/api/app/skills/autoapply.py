@@ -1159,6 +1159,23 @@ async def _fail(run_id: int, message: str) -> None:
             await db.commit()
 
 
+# What the runner is doing right now, straight from the runner (not the DB):
+# the Auto Apply page shows it, so a run stuck in the wrong state is visible.
+RUNNER: dict[str, Any] = {"alive": False, "heartbeat": None, "run_id": None, "since": None, "last_error": None}
+
+
+def runner_status() -> dict:
+    hb = RUNNER.get("heartbeat")
+    age = (now_utc() - hb).total_seconds() if hb else None
+    return {
+        "alive": bool(RUNNER.get("alive")) and age is not None and age < TICK_SECONDS * 6 + 30,
+        "heartbeat_age_s": round(age, 1) if age is not None else None,
+        "current_run_id": RUNNER.get("run_id"),
+        "since": RUNNER.get("since"),
+        "last_error": RUNNER.get("last_error"),
+    }
+
+
 def cancel(run_id: int) -> None:
     _CANCELLED.add(run_id)
 
@@ -1187,10 +1204,17 @@ async def run_forever() -> None:
                         select(ApplyRun.id).where(ApplyRun.state == "queued").order_by(ApplyRun.id).limit(1)
                     )
                 ).scalar_one_or_none()
+            RUNNER.update(alive=True, heartbeat=now_utc())
             if nxt is not None:
-                await execute(nxt)
+                log.info("auto-apply runner: starting run %s", nxt)
+                RUNNER.update(run_id=nxt, since=now_utc())
+                try:
+                    await execute(nxt)
+                finally:
+                    RUNNER.update(run_id=None, since=None, heartbeat=now_utc())
                 continue
-        except Exception:
+        except Exception as exc:
+            RUNNER["last_error"] = f"{type(exc).__name__}: {exc}"[:500]
             log.exception("auto-apply runner tick crashed; continuing")
         await asyncio.sleep(TICK_SECONDS)
 
