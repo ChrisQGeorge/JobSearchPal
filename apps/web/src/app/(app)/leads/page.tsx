@@ -62,6 +62,8 @@ type Lead = {
   tracked_job_id: number | null;
   relevance_score: number | null;
   has_description?: boolean | null;
+  // Hide-duplicates view: other leads with the same title + company.
+  duplicates?: number;
 };
 
 // One input row of a Bright Data keyword-discovery query — the same
@@ -528,6 +530,24 @@ export default function LeadsPage() {
   const [sourceFilter, setSourceFilter] = useState<number | "all">("all");
   const [search, setSearch] = useState("");
   const [remoteOnly, setRemoteOnly] = useState(false);
+  // Collapse leads with the same title + company to one (the newest).
+  // Remembered per browser.
+  const [dedupe, setDedupe] = useState(false);
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem("jsp:leads:dedupe") === "1") setDedupe(true);
+    } catch {
+      /* storage blocked */
+    }
+  }, []);
+  function toggleDedupe(v: boolean) {
+    setDedupe(v);
+    try {
+      window.localStorage.setItem("jsp:leads:dedupe", v ? "1" : "0");
+    } catch {
+      /* storage blocked */
+    }
+  }
   const [selected, setSelected] = useState<Set<number>>(new Set());
   // Gmail-style "select all N matching" — acts on every lead matching
   // the current filters server-side, not just the loaded page.
@@ -601,6 +621,7 @@ export default function LeadsPage() {
       q: debouncedSearch || null,
       remote_only: remoteOnly,
       use_filters: true,
+      dedupe,
     };
   }
 
@@ -615,6 +636,7 @@ export default function LeadsPage() {
       if (sourceFilter !== "all") params.set("source_id", String(sourceFilter));
       if (debouncedSearch) params.set("q", debouncedSearch);
       if (remoteOnly) params.set("remote_only", "true");
+      if (dedupe) params.set("dedupe", "true");
       params.set("use_filters", "true");
       params.set("offset", String(pageArg * pageSize));
       params.set("limit", String(pageSize));
@@ -681,7 +703,7 @@ export default function LeadsPage() {
     if (page !== 0) setPage(0);
     else void loadLeads(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stateFilter, sourceFilter, remoteOnly, debouncedSearch, pageSize, filtersVersion]);
+  }, [stateFilter, sourceFilter, remoteOnly, dedupe, debouncedSearch, pageSize, filtersVersion]);
 
   // Skips its first run: the filters effect above already loads page 0 on
   // mount (both used to fire — two identical, expensive page queries).
@@ -813,8 +835,8 @@ export default function LeadsPage() {
       const out = await api.post<{ promoted: number; dismissed: number; remaining?: number }>(
         "/api/v1/job-leads/action",
         allMatching
-          ? { all_matching: leadFilters(), action }
-          : { ids: [...selected], action },
+          ? { all_matching: leadFilters(), action, include_duplicates: dedupe }
+          : { ids: [...selected], action, include_duplicates: dedupe },
       );
       const pieces: string[] = [];
       if (out.promoted > 0)
@@ -1057,6 +1079,18 @@ export default function LeadsPage() {
             />
             Remote only
           </label>
+          <label
+            className="text-xs flex items-center gap-1.5 text-corp-muted self-end pb-2"
+            title="Show one lead per title + company (the newest). Dismissing or adding it also dismisses its hidden duplicates."
+          >
+            <input
+              type="checkbox"
+              className="accent-corp-accent"
+              checked={dedupe}
+              onChange={(e) => toggleDedupe(e.target.checked)}
+            />
+            Hide duplicates
+          </label>
           <button
             type="button"
             className="jsp-btn-ghost text-xs self-end"
@@ -1290,6 +1324,14 @@ function LeadRow({
             <span className="text-sm block truncate">{lead.title}</span>
           )}
           <span className="text-[11px] text-corp-muted truncate block">
+            {lead.duplicates ? (
+              <span
+                className="mr-1.5 px-1 rounded border border-corp-border text-corp-text"
+                title="Other leads with the same title and company, hidden by “Hide duplicates”"
+              >
+                +{lead.duplicates} duplicate{lead.duplicates === 1 ? "" : "s"}
+              </span>
+            ) : null}
             {subline}
           </span>
         </div>

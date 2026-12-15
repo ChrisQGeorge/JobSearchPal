@@ -22,8 +22,8 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import case, func, select, update
-from sqlalchemy.orm import defer
+from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy.orm import aliased, defer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db, long_running
@@ -244,6 +244,9 @@ class LeadOut(BaseModel):
     # Paged inbox omits description_md (it's most of the payload) and
     # sets this instead; the preview fetches the body on demand.
     has_description: Optional[bool] = None
+    # With dedupe on: how many other matching leads share this one's title
+    # and company (hidden behind it).
+    duplicates: int = 0
 
 
 class LeadFilterIn(BaseModel):
@@ -256,6 +259,9 @@ class LeadFilterIn(BaseModel):
     remote_only: bool = False
     # Apply the user's saved keyword filters (include / exclude modes).
     use_filters: bool = False
+    # Collapse duplicates — same title + company, case-insensitive — to the
+    # newest lead of each group.
+    dedupe: bool = False
 
 
 class LeadActionIn(BaseModel):
@@ -265,6 +271,9 @@ class LeadActionIn(BaseModel):
     ids: list[int] = Field(default_factory=list)
     all_matching: Optional[LeadFilterIn] = None
     action: str = Field(description="One of: review, dismissed.")
+    # Dedupe view: also dismiss the hidden duplicates (still `new`) of the
+    # leads acted on, so they don't surface one by one afterwards.
+    include_duplicates: bool = False
 
 
 class LeadPageOut(BaseModel):
@@ -813,27 +822,52 @@ async def poll_now(
 # ----- Leads ----------------------------------------------------------------
 
 
-def _lead_where(user_id: int, f: LeadFilterIn) -> list:
-    conds = [JobLead.user_id == user_id]
+def _lead_where(user_id: int, f: LeadFilterIn, M: Any = JobLead) -> list:
+    conds = [M.user_id == user_id]
     if f.state and f.state != "all":
-        conds.append(JobLead.state == f.state)
+        conds.append(M.state == f.state)
     if f.source_id is not None:
-        conds.append(JobLead.source_id == f.source_id)
+        conds.append(M.source_id == f.source_id)
     if f.remote_only:
-        conds.append(JobLead.remote_policy == "remote")
+        conds.append(M.remote_policy == "remote")
     if f.q and f.q.strip():
         like = f"%{f.q.strip()}%"
         conds.append(
-            JobLead.title.ilike(like)
-            | JobLead.organization_name.ilike(like)
-            | JobLead.location.ilike(like)
+            M.title.ilike(like)
+            | M.organization_name.ilike(like)
+            | M.location.ilike(like)
         )
     if f.use_filters:
-        conds.extend(_keyword_filter_conds(user_id))
+        conds.extend(_keyword_filter_conds(user_id, M))
+    if f.dedupe and M is JobLead:
+        conds.append(JobLead.id.in_(select(_dupe_groups(user_id, f).c.keep_id)))
     return conds
 
 
-def _keyword_filter_conds(user_id: int) -> list:
+def _dupe_key(M: Any = JobLead) -> tuple:
+    """What makes two leads the same job: title + company, trimmed and
+    case-insensitive."""
+    return (
+        func.lower(func.trim(M.title)),
+        func.lower(func.trim(func.coalesce(M.organization_name, ""))),
+    )
+
+
+def _dupe_groups(user_id: int, f: LeadFilterIn):
+    """One row per duplicate group among the leads matching `f`: the
+    newest lead's id (keep_id) and the group size (n). Built on an alias
+    so it never correlates with an outer JobLead query."""
+    A = aliased(JobLead)
+    conds = _lead_where(user_id, f.model_copy(update={"dedupe": False}), A)
+    return (
+        select(func.max(A.id).label("keep_id"), func.count(A.id).label("n"))
+        .where(*conds)
+        .group_by(*_dupe_key(A))
+        .subquery()
+    )
+
+
+def _keyword_filter_conds(user_id: int, M: Any = JobLead) -> list:
     """Active saved keyword filters → SQL: every include filter must
     match, no exclude filter may match. Each filter checks only its own
     field."""
@@ -843,7 +877,7 @@ def _keyword_filter_conds(user_id: int) -> list:
     for flt in get_filters(user_id):
         if flt["mode"] == "off":
             continue
-        cond = filter_condition(JobLead, flt)
+        cond = filter_condition(M, flt)
         if cond is None:
             continue
         out.append(cond if flt["mode"] == "include" else ~cond)
@@ -907,6 +941,7 @@ async def list_leads_page(
     q: Optional[str] = Query(default=None),
     remote_only: bool = Query(default=False),
     use_filters: bool = Query(default=False),
+    dedupe: bool = Query(default=False),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
@@ -943,23 +978,34 @@ async def list_leads_page(
             ).one()
             for (fid, _), n in zip(live, sums):
                 filter_counts[fid] = int(n or 0)
-    total = (
-        await db.execute(select(func.count(JobLead.id)).where(*conds))
-    ).scalar_one()
+    cols = [
+        JobLead.id, JobLead.source_id, JobLead.title,
+        JobLead.organization_name, JobLead.location,
+        JobLead.remote_policy, JobLead.source_url, JobLead.posted_at,
+        JobLead.first_seen_at, JobLead.expires_at, JobLead.state,
+        JobLead.tracked_job_id, JobLead.relevance_score,
+        (func.coalesce(func.length(JobLead.description_md), 0) > 0).label("has_description"),
+        JobSource.kind.label("source_kind"),
+        JobSource.label.label("source_label"),
+    ]
+    if dedupe:
+        # One row per title + company: the newest lead, carrying how many
+        # duplicates it hides.
+        groups = _dupe_groups(user.id, base.model_copy(update={"use_filters": use_filters}))
+        total = (await db.execute(select(func.count()).select_from(groups))).scalar_one()
+        stmt = (
+            select(*cols, (groups.c.n - 1).label("duplicates"))
+            .join(groups, groups.c.keep_id == JobLead.id)
+        )
+    else:
+        total = (
+            await db.execute(select(func.count(JobLead.id)).where(*conds))
+        ).scalar_one()
+        stmt = select(*cols).where(*conds)
     rows = (
         await db.execute(
-            select(
-                JobLead.id, JobLead.source_id, JobLead.title,
-                JobLead.organization_name, JobLead.location,
-                JobLead.remote_policy, JobLead.source_url, JobLead.posted_at,
-                JobLead.first_seen_at, JobLead.expires_at, JobLead.state,
-                JobLead.tracked_job_id, JobLead.relevance_score,
-                (func.coalesce(func.length(JobLead.description_md), 0) > 0).label("has_description"),
-                JobSource.kind.label("source_kind"),
-                JobSource.label.label("source_label"),
-            )
+            stmt
             .join(JobSource, JobSource.id == JobLead.source_id)
-            .where(*conds)
             .order_by(JobLead.first_seen_at.desc(), JobLead.id.desc())
             .offset(offset)
             .limit(limit)
@@ -1131,11 +1177,18 @@ async def lead_bulk_action(
     if not payload.ids and payload.all_matching is None:
         raise HTTPException(status_code=422, detail="Give ids or all_matching.")
     if payload.all_matching is not None:
-        conds = _lead_where(user.id, payload.all_matching)
+        flt = payload.all_matching
+        if action == "dismissed" and flt.dedupe:
+            # Dismissing everything matching: the hidden duplicates match too.
+            flt = flt.model_copy(update={"dedupe": False})
+        conds = _lead_where(user.id, flt)
     else:
         conds = [JobLead.user_id == user.id, JobLead.id.in_(payload.ids)]
 
     if action == "dismissed":
+        dupes = 0
+        if payload.include_duplicates and payload.ids:
+            dupes = await _dismiss_duplicates_of(db, user.id, payload.ids)
         # Promoted leads keep their state — they're tracked jobs now.
         result = await db.execute(
             update(JobLead)
@@ -1144,7 +1197,7 @@ async def lead_bulk_action(
             .execution_options(synchronize_session=False)
         )
         await db.commit()
-        return LeadActionOut(dismissed=result.rowcount or 0)
+        return LeadActionOut(dismissed=(result.rowcount or 0) + dupes)
 
     # Lean select: ids + url + whether the lead came from a Bright Data
     # source — never the description or the multi-KB raw payload. Bright
@@ -1205,12 +1258,46 @@ async def lead_bulk_action(
         ).scalars().all():
             await _promote_lead(db, lead, user)
     promoted = len(rows)
+    dupes = 0
+    if payload.include_duplicates and rows:
+        # The job is in the tracker now; its other copies would just
+        # resurface in the inbox.
+        dupes = await _dismiss_duplicates_of(db, user.id, [r.id for r in rows])
     await db.commit()
     return LeadActionOut(
         promoted=promoted,
+        dismissed=dupes,
         failed_ids=failed,
         remaining=1 if more else 0,
     )
+
+
+async def _dismiss_duplicates_of(db: AsyncSession, user_id: int, lead_ids: list[int]) -> int:
+    """Dismiss the still-`new` leads that share a title + company with any
+    of `lead_ids` (not those leads themselves). Returns how many."""
+    t, o = _dupe_key()
+    keys = sorted({
+        (r[0], r[1])
+        for r in (
+            await db.execute(select(t, o).where(JobLead.user_id == user_id, JobLead.id.in_(lead_ids)))
+        ).all()
+    })
+    total = 0
+    for i in range(0, len(keys), 200):
+        chunk = keys[i:i + 200]
+        result = await db.execute(
+            update(JobLead)
+            .where(
+                JobLead.user_id == user_id,
+                JobLead.state == "new",
+                JobLead.id.notin_(lead_ids),
+                or_(*[and_(t == kt, o == ko) for kt, ko in chunk]),
+            )
+            .values(state="dismissed")
+            .execution_options(synchronize_session=False)
+        )
+        total += result.rowcount or 0
+    return total
 
 
 def register(app) -> None:
