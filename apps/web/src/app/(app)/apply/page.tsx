@@ -122,7 +122,7 @@ type NeedsYou = {
   updated_at: string | null;
   queued: boolean;
 };
-type Settings = { not_interested_conditions: string; live_wait_minutes: number };
+type Settings = { not_interested_conditions: string };
 
 function when(iso: string | null | undefined): string {
   if (!iso) return "—";
@@ -289,13 +289,13 @@ function AutoApplyPage() {
           <div className="jsp-card p-2 space-y-1 max-h-[70vh] overflow-y-auto">
             {runs.length === 0 ? (
               <p className="text-xs text-corp-muted p-2">
-                No runs yet. Tick jobs in the Apply queue panel and click <strong>Auto-apply selected</strong>, or use
+                No runs yet. Tick jobs in the Auto-apply list and click <strong>Auto-apply selected</strong>, or use
                 the <strong>Auto-apply</strong> button on a job&apos;s page.
               </p>
             ) : null}
             {queuedCount ? (
               <p className="text-[10px] uppercase tracking-wider text-corp-muted px-2 pt-1">
-                {queuedCount} queued · runs one at a time, top first
+                Apply queue: {queuedCount} waiting · one at a time, top first
               </p>
             ) : null}
             {shownRuns.map((r) => (
@@ -506,7 +506,7 @@ function BrowserPanel({ queueShown, onToggleQueue }: { queueShown: boolean; onTo
           </span>
         ) : null}
         <button className="jsp-btn-ghost text-xs" onClick={onToggleQueue}>
-          {queueShown ? "Hide queue" : "Show queue"}
+          {queueShown ? "Hide auto-apply list" : "Show auto-apply list"}
         </button>
         <button className="jsp-btn-ghost text-xs" onClick={toggleShow}>
           {show ? "Hide view" : "Show view"}
@@ -556,7 +556,7 @@ function BrowserPanel({ queueShown, onToggleQueue }: { queueShown: boolean; onTo
   );
 }
 
-// ---- Apply queue (pick jobs to auto-apply) ------------------------------------------
+// ---- Auto-apply list (pick jobs to add to the apply queue) -----------------------------
 
 type QueueItem = {
   id: number;
@@ -603,6 +603,8 @@ function QueuePanel({ runs, onQueued }: { runs: Run[]; onQueued: (runIds: number
     (it) => !q || `${it.title} ${it.organization_name ?? ""}`.toLowerCase().includes(q),
   );
   const selectable = shown.filter((it) => !busyJob(it.id));
+  // Ready to go: a generated resume AND cover letter.
+  const withDocs = selectable.filter((it) => it.has_resume && it.has_cover_letter);
 
   function toggle(id: number) {
     setPicked((p) => {
@@ -624,8 +626,9 @@ function QueuePanel({ runs, onQueued }: { runs: Run[]; onQueued: (runIds: number
         { job_ids: ids, instructions: instructions.trim() || null, auto_submit: autoSubmit },
       );
       setPicked(new Set());
+      void load();
       setMsg(
-        `Queued ${out.queued.length} run(s) — they go one at a time.` +
+        `Added ${out.queued.length} to the apply queue — they go one at a time.` +
           (out.skipped.length ? ` Skipped ${out.skipped.length}: ${[...new Set(out.skipped.map((s) => s.reason))].join(" / ")}` : ""),
       );
       onQueued(out.queued);
@@ -639,13 +642,14 @@ function QueuePanel({ runs, onQueued }: { runs: Run[]; onQueued: (runIds: number
   return (
     <aside className="jsp-card p-3 space-y-2 flex flex-col min-h-0 xl:max-h-[calc(100vh-8rem)] xl:sticky xl:top-4">
       <div className="flex items-center gap-2">
-        <span className="text-sm font-medium flex-1">Apply queue</span>
+        <span className="text-sm font-medium flex-1">Auto-apply list</span>
         <button className="jsp-btn-ghost text-[11px]" onClick={() => void load()}>
           Refresh
         </button>
       </div>
       <p className="text-[11px] text-corp-muted">
-        Jobs marked <em>Interested</em> or <em>In progress</em>. Tick the ones the agent should apply to.
+        Jobs marked <em>Interested</em> or <em>In progress</em>. Tick the ones the agent should apply to — they join
+        the back of the apply queue.
       </p>
       <input
         className="jsp-input text-xs"
@@ -661,6 +665,14 @@ function QueuePanel({ runs, onQueued }: { runs: Run[]; onQueued: (runIds: number
         >
           Select all{q ? " shown" : ""} ({selectable.length})
         </button>
+        <button
+          className="hover:text-corp-accent underline"
+          title="Only jobs with a generated resume and cover letter"
+          onClick={() => setPicked(new Set(withDocs.map((it) => it.id)))}
+          disabled={withDocs.length === 0}
+        >
+          Select all with docs ({withDocs.length})
+        </button>
         {picked.size ? (
           <button className="hover:text-corp-accent underline" onClick={() => setPicked(new Set())}>
             Clear ({picked.size})
@@ -671,7 +683,7 @@ function QueuePanel({ runs, onQueued }: { runs: Run[]; onQueued: (runIds: number
         {items === null ? <p className="text-xs text-corp-muted px-1">Loading…</p> : null}
         {items && shown.length === 0 ? (
           <p className="text-xs text-corp-muted px-1">
-            {items.length === 0 ? "Nothing in the apply queue — mark jobs Interested first." : "No matches."}
+            {items.length === 0 ? "Nothing to auto-apply to — mark jobs Interested first." : "No matches."}
           </p>
         ) : null}
         {shown.map((it) => {
@@ -1346,7 +1358,7 @@ function NeedsYouSection({ refreshKey, onRetried }: { refreshKey: number; onRetr
       >
         {open ? "▾" : "▸"} Needs you ({rows.length})
         <span className="normal-case tracking-normal text-[11px] text-corp-muted">
-          jobs auto-apply couldn&apos;t finish alone — each tried once
+          awaiting human — resolve one and it goes to the back of the apply queue
         </span>
       </button>
       {open ? (
@@ -1371,19 +1383,17 @@ function NeedsYouCard({ row, onDone }: { row: NeedsYou; onDone: () => void }) {
   const [res, setRes] = useState(row.resolution ?? "");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
-  async function run(kind: "retry" | "save" | "not_interested") {
+  async function run(kind: "retry" | "not_interested") {
     setBusy(true);
     setMsg(null);
     try {
       if (kind === "retry") {
+        // Saves the resolution and adds the job to the back of the apply queue.
         await api.post(`/api/v1/autoapply/jobs/${row.job_id}/retry`, { resolution: res });
-      } else if (kind === "save") {
-        await api.put(`/api/v1/jobs/${row.job_id}`, { awaiting_human_resolution: res.trim() || null });
-        setMsg("Saved.");
       } else {
         await api.put(`/api/v1/jobs/${row.job_id}`, { status: "not_interested" });
       }
-      if (kind !== "save") onDone();
+      onDone();
     } catch (e) {
       setMsg(errText(e, "Request failed."));
     } finally {
@@ -1397,7 +1407,7 @@ function NeedsYouCard({ row, onDone }: { row: NeedsYou; onDone: () => void }) {
           {row.job_title ?? `Job #${row.job_id}`}
         </Link>
         {row.company ? <span className="text-corp-muted"> · {row.company}</span> : null}
-        {row.queued ? <span className="ml-2 text-corp-accent">retry queued</span> : null}
+        {row.queued ? <span className="ml-2 text-corp-accent">in the apply queue</span> : null}
       </div>
       <div className="text-xs whitespace-pre-wrap">{row.reason}</div>
       <textarea
@@ -1408,11 +1418,12 @@ function NeedsYouCard({ row, onDone }: { row: NeedsYou; onDone: () => void }) {
         disabled={busy}
       />
       <div className="flex flex-wrap items-center gap-2">
-        <button className="jsp-btn-primary text-xs" disabled={busy || row.queued} onClick={() => run("retry")}>
-          Save &amp; retry
-        </button>
-        <button className="jsp-btn-ghost text-xs" disabled={busy} onClick={() => run("save")}>
-          Save only
+        <button
+          className="jsp-btn-primary text-xs"
+          disabled={busy || row.queued || !res.trim()}
+          onClick={() => run("retry")}
+        >
+          Resolve &amp; re-queue
         </button>
         <button className="jsp-btn-ghost text-xs" disabled={busy} onClick={() => run("not_interested")}>
           Not interested
@@ -1461,33 +1472,24 @@ function RulesPanel() {
         </p>
         <textarea
           className="jsp-input text-sm min-h-[140px] font-mono"
-          placeholder={"Fail if the LinkedIn job page says onsite or hybrid
-Fail if the posting requires an active security clearance
-Fail if the salary range tops out under $120k"}
+          placeholder={[
+            "Fail if the LinkedIn job page says onsite or hybrid",
+            "Fail if the posting requires an active security clearance",
+            "Fail if the salary range tops out under $120k",
+          ].join("\n")}
           value={s.not_interested_conditions}
           onChange={(e) => setS({ ...s, not_interested_conditions: e.target.value })}
         />
       </section>
-      <section className="jsp-card p-3 space-y-2">
-        <h3 className="text-sm font-medium">When the agent gets stuck</h3>
-        <p className="text-xs text-corp-muted">
-          Each job is tried once. A question or a “step in on the browser” request (CAPTCHA, an account it can&apos;t
-          create…) shows under <strong>Waiting for you</strong> for this long; if nobody answers, the job goes to{" "}
-          <strong>awaiting human</strong> with the reason and the queue moves on. 0 = hand it over at once. Submit
-          approvals wait up to 30 minutes.
+      <section className="jsp-card p-3 space-y-1 text-xs text-corp-muted">
+        <h3 className="text-sm font-medium text-corp-text">When the agent gets stuck</h3>
+        <p>
+          Each job is tried once. If the agent has a question it can&apos;t answer from your saved data, or a site blocks
+          it (CAPTCHA, an account it can&apos;t create…), it doesn&apos;t wait: the job goes to{" "}
+          <strong>awaiting human</strong> with the question as the reason and the queue moves on. Write the resolution
+          (under <strong>Needs you</strong>, or in the awaiting-human box on the job&apos;s page) and the job goes back
+          to the end of the apply queue; the next attempt reads your resolution.
         </p>
-        <label className="text-xs text-corp-muted flex items-center gap-2">
-          Wait for me
-          <input
-            type="number"
-            min={0}
-            max={30}
-            className="jsp-input text-sm w-20"
-            value={s.live_wait_minutes}
-            onChange={(e) => setS({ ...s, live_wait_minutes: Math.max(0, Math.min(30, Number(e.target.value) || 0)) })}
-          />
-          minutes
-        </label>
       </section>
       <div className="flex items-center gap-2">
         <button className="jsp-btn-primary text-sm" disabled={busy} onClick={save}>

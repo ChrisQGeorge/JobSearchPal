@@ -77,11 +77,9 @@ LIVE_STATES = ("running", "awaiting_user")
 # job is at status=not_interested. failed: a system problem (browser, CLI),
 # the job is left alone.
 FINAL_STATES = ("submitted", "needs_human", "not_interested", "failed", "cancelled")
-# How long a question / "step in on the browser" request stays live in the
-# "Waiting for you" inbox before the run parks the job for later (per-user
-# setting; 0 = park at once). Submit approvals wait APPROVAL_TIMEOUT_SECONDS.
-DEFAULT_LIVE_WAIT_MINUTES = 3
-MAX_LIVE_WAIT_MINUTES = 30
+# A question (or "step in on the browser") never waits: the run parks the job
+# at awaiting_human right away and the queue moves on. Only submit approvals
+# wait live (ASK_TIMEOUT_SECONDS).
 SOURCE = "auto_apply"
 
 # Jobs in these statuses may be moved to `applied` when a run submits.
@@ -131,11 +129,11 @@ HOW TO WORK
 6. Demographic / EEO / veteran / disability / age questions: answer from materials.demographics (map the stored value to the closest option the form offers). Where a field is missing or says "decline to answer", choose the form's "decline / prefer not to say" option. Never infer demographics from names or anything else.
 7. Upload the resume (and cover letter where there's a slot) with browser_file_upload using the paths above. Paste the cover letter text into text boxes that ask for one.
    "Autofill / fill from resume" options: use them — they save time — but NEVER trust the result. Resume parsers routinely swap job titles and employers, mangle or shift dates, merge or split roles, drop jobs, invent duplicate entries, put bullet points in the wrong role, misread degrees/schools, and mangle names, phones and addresses. After the site fills the form, go through EVERY autofilled section (snapshot each page / expand each entry) and check each field against materials.resume_text and the structured materials (work_history, education, contact, names): fix wrong values, add missing entries, delete junk or duplicate entries, and clear fields that contain text that isn't in your data. Prefer the structured materials for exact dates and names; use resume_text for descriptions. Report what you corrected with report_progress (e.g. "Autofill: fixed 2 swapped titles, removed 1 duplicate role, corrected 3 dates"). If parsing made a mess that's faster to redo, delete the parsed entries and enter them manually from the materials.
-8. When the site gives you trouble — a CAPTCHA or "verify you're human", an email/SMS code you can't get, an account you can't create or sign in to, a widget you can't operate, a page that didn't work on your one honest retry — call mcp__jsp__ask_user(question, in_browser=true) describing exactly what's wrong. If the user is around, they step in on the live browser; their clicks and choices are recorded, and you get back their explanation plus the actions they took — learn from both and carry on from where they left the page (take a fresh snapshot first). If they don't reply within a few minutes, the reply tells you the job was handed to them for later ("PARKED") — then stop at once.
+8. mcp__jsp__ask_user ENDS this attempt: the job goes to the user's "awaiting human" list with your question as the reason, and a later attempt gets their resolution. So use it only when you truly can't go on — and make it count: before asking about form answers, look through the rest of the form (later pages too, where you can reach them) and put EVERY missing answer in the one question. Use it with in_browser=true when the site gives you trouble — a CAPTCHA or "verify you're human", an email/SMS code you can't get, an account you can't create or sign in to, a widget you can't operate, a page that didn't work on your one honest retry — describing exactly what's wrong and where. After it returns PARKED, stop at once.
 9. {submit_policy}
 10. After submitting, confirm the confirmation page/message, then call mcp__jsp__finish(status="submitted", summary, confirmation).
 11. Try each thing ONCE, plus at most one honest retry — never loop. When you can't go on and asking didn't get you unstuck (or there's nobody to ask), call finish(status="needs_human", summary) where summary says exactly what a person has to do or answer so the next attempt succeeds (e.g. "Workday asks for an employee referral ID — need it or confirmation to leave blank", "hCaptcha on the sign-in page"). The job goes to the user's "awaiting human" list with that reason; their written resolution is given to the next attempt.
-12. Site skills are ONLY for sites that gave you trouble. If (and only if) the user had to step in on a site during this run, call mcp__jsp__save_site_skill for that site before finishing: turn the user's explanation and the actions they took into a concise, reusable playbook — what the problem was, how to recognise it, and exactly how to get past it next time — merged with any existing skill for the site (keep what is still true). Never include personal data, typed values, answers or credentials. Don't write skills for sites that went smoothly.
+12. Site skills are ONLY for sites that gave you trouble. If (and only if) the user had to step in on a site — during this run, or an earlier attempt parked on a site problem the user's resolution explains — call mcp__jsp__save_site_skill for that site before finishing: turn the user's explanation and the actions they took into a concise, reusable playbook — what the problem was, how to recognise it, and exactly how to get past it next time — merged with any existing skill for the site (keep what is still true). Never include personal data, typed values, answers or credentials. Don't write skills for sites that went smoothly.
 13. Use mcp__jsp__report_progress at milestones (logged in, page N of M, uploaded resume, ready to submit) so the user can follow along.
 """
 
@@ -634,14 +632,7 @@ async def stage_files(db, user_id: int, job: TrackedJob, run_id: int) -> dict[st
 
 def _clean_settings(raw: Any) -> dict:
     raw = raw if isinstance(raw, dict) else {}
-    try:
-        wait = int(raw.get("live_wait_minutes", DEFAULT_LIVE_WAIT_MINUTES))
-    except (TypeError, ValueError):
-        wait = DEFAULT_LIVE_WAIT_MINUTES
-    return {
-        "not_interested_conditions": str(raw.get("not_interested_conditions") or "")[:8000],
-        "live_wait_minutes": max(0, min(wait, MAX_LIVE_WAIT_MINUTES)),
-    }
+    return {"not_interested_conditions": str(raw.get("not_interested_conditions") or "")[:8000]}
 
 
 async def get_settings(db, user_id: int) -> dict:
@@ -704,7 +695,7 @@ async def settle_job(db, run: ApplyRun, outcome: str, reason: str) -> None:
 _STOPPED: set[int] = set()
 
 
-async def park_run(run_id: int, reason: str) -> None:
+async def park_run(run_id: int, reason: str, park: Optional[dict] = None) -> None:
     async with _session_factory()() as db:
         run = await db.get(ApplyRun, run_id)
         if run is None or run.state in FINAL_STATES:
@@ -716,12 +707,43 @@ async def park_run(run_id: int, reason: str) -> None:
         res.pop("awaiting", None)
         res.pop("in_browser", None)
         res["summary"] = reason[:4000]
+        if park:
+            res["park"] = park
         run.result = res
         await settle_job(db, run, "needs_human", reason)
         await db.commit()
     _STOPPED.add(run_id)
     alog.event(run_id, "parked", reason=reason)
     await add_step(run_id, "finish", {"status": "needs_human", "summary": reason})
+
+
+async def _seed_from_parked(db, run: ApplyRun, job: TrackedJob) -> dict:
+    """A new attempt after the user resolved a run parked on a *site*
+    problem (ask_user in_browser): that problem plus the user's resolution
+    count as an intervention on the site, so a skill gets written from it
+    (by the agent, or server-side after the run)."""
+    resolution = (job.awaiting_human_resolution or "").strip()
+    if not resolution:
+        return {}
+    prev = (
+        await db.execute(
+            select(ApplyRun)
+            .where(ApplyRun.tracked_job_id == job.id, ApplyRun.id < run.id, ApplyRun.state == "needs_human")
+            .order_by(ApplyRun.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    park = ((prev.result if prev else None) or {}).get("park") or {}
+    if not (park.get("in_browser") and park.get("domain")):
+        return {}
+    return {"interventions": [{
+        "domain": park["domain"],
+        "problem": (prev.error_message or "")[:2000],
+        "user_note": resolution[:4000],
+        "actions": [],
+        "at": now_utc().isoformat(timespec="seconds"),
+        "from_run": prev.id,
+    }]}
 
 
 async def build_prompt(db, run: ApplyRun, job: TrackedJob, materials: dict) -> str:
@@ -854,6 +876,27 @@ def _intervention_domain(events: list[dict], fallback_url: Optional[str]) -> Opt
     return None
 
 
+async def park_for_question(run_id: int, question: str, label: str, in_browser: bool = False) -> str:
+    """ask_user: no waiting, no retry — the job goes straight to
+    awaiting_human with the question as the reason, and the queue moves on.
+    Where it happened is kept so the next attempt (after the user writes a
+    resolution) can turn a site problem into a site skill."""
+    url = None
+    try:
+        url = (await browser_call("POST", "/record/start")).get("url")
+        await browser_call("POST", "/record/stop")
+    except BrowserError as exc:
+        alog.event(run_id, "error", where="park_for_question", error=str(exc))
+    alog.event(run_id, "ask_parks", in_browser=bool(in_browser), question=question, url=url)
+    await add_step(run_id, "ask_user", {"question": question, "kind": "question", "in_browser": bool(in_browser)})
+    _emit(run_id, label, {"kind": "text", "text": f"Handed to you (awaiting human): {question[:300]}"})
+    await park_run(run_id, question, {"in_browser": bool(in_browser), "domain": site_key(url) if url else None})
+    return (
+        "PARKED: the job was handed to the user (awaiting human) with your question as the reason; the next "
+        "attempt gets their resolution. Stop now — make no more tool calls."
+    )
+
+
 async def wait_for_user(
     run_id: int, question: str, kind: str, label: str, in_browser: bool = False
 ) -> str:
@@ -888,12 +931,7 @@ async def wait_for_user(
         except BrowserError:
             return []
 
-    if kind == "approval":
-        wait_s = ASK_TIMEOUT_SECONDS
-    else:
-        async with _session_factory()() as db:
-            run = await db.get(ApplyRun, run_id)
-            wait_s = (await get_settings(db, run.user_id))["live_wait_minutes"] * 60
+    wait_s = ASK_TIMEOUT_SECONDS
     deadline = time.monotonic() + wait_s
     while True:
         await asyncio.sleep(2)
@@ -1114,7 +1152,7 @@ async def execute(run_id: int) -> None:
         run.state, run.started_at = "running", now_utc()
         run.model = get_model_for("auto_apply") or None
         run.agent_token_hash = hashlib.sha256(token.encode()).hexdigest()
-        run.result = {}
+        run.result = await _seed_from_parked(db, run, job)
         await db.commit()
         label = f"Auto-apply: {job.title}"[:200]
         try:

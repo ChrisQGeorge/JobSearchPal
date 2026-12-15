@@ -1088,6 +1088,7 @@ async def _update_job_once(
         _validate_simple(data["remote_policy"], REMOTE_POLICIES, "remote_policy")
 
     prior_status = job.status
+    prior_resolution = (job.awaiting_human_resolution or "").strip()
     for k, v in data.items():
         setattr(job, k, v)
 
@@ -1147,6 +1148,15 @@ async def _update_job_once(
 
     await db.commit()
     await db.refresh(job)
+
+    # Resolving an auto-apply awaiting-human request (a new resolution while
+    # the job is still awaiting human) queues another attempt at the back of
+    # the auto-apply queue — the run reads the resolution.
+    new_resolution = (job.awaiting_human_resolution or "").strip()
+    if "awaiting_human_resolution" in data and new_resolution and new_resolution != prior_resolution:
+        from app.api.v1.autoapply import requeue_after_resolution
+        if await requeue_after_resolution(db, user, job):
+            await db.refresh(job)
 
     org_names = await _org_names_for(
         db, {job.organization_id} if job.organization_id else set()

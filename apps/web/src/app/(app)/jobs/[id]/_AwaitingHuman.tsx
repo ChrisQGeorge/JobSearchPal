@@ -30,6 +30,8 @@ export function AwaitingHumanBox({
     text.trim() !== (reason ?? "").trim() || res.trim() !== (resolution ?? "").trim();
   // Resolution shows once there is a request — or a resolution already saved.
   const hasProblem = text.trim().length > 0 || (resolution ?? "").trim().length > 0;
+  // Parked by auto-apply: saving a resolution re-queues the job (server side).
+  const fromAutoApply = (reason ?? "").startsWith("Auto-apply run #");
 
   return (
     <section className="jsp-card p-3 mb-4 border-l-4 border-l-green-500 bg-green-500/5 space-y-2">
@@ -57,7 +59,9 @@ export function AwaitingHumanBox({
       ) : null}
       <div className="flex items-center gap-2">
         <span className="text-[11px] text-corp-muted flex-1">
-          {awaiting
+          {awaiting && fromAutoApply
+            ? "Save a resolution and auto-apply tries again: the job goes to the back of the apply queue, and the agent reads your resolution."
+            : awaiting
             ? "Write the resolution, then change the status so the agent can try again."
             : "Kept visible because it has a resolution. Agents read it via get_human_help / get_job; clear the resolution to hide this box."}
         </span>

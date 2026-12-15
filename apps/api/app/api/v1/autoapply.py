@@ -266,7 +266,6 @@ async def cancel_run(run_id: int, db: AsyncSession = Depends(get_db), user: User
 
 class SettingsIn(BaseModel):
     not_interested_conditions: Optional[str] = Field(default=None, max_length=8000)
-    live_wait_minutes: Optional[int] = Field(default=None, ge=0, le=aa.MAX_LIVE_WAIT_MINUTES)
 
 
 @router.get("/settings")
@@ -319,14 +318,43 @@ async def retry_job(
     job_id: int, payload: RetryIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
 ) -> dict:
     """Save the resolution to the job's awaiting-human request (the next run
-    reads it) and queue one new attempt."""
+    reads it) and queue one new attempt at the back of the queue."""
     job = await db.get(TrackedJob, job_id)
     if job is None or job.user_id != user.id:
         raise HTTPException(status_code=404, detail="Job not found.")
     if payload.resolution is not None:
         job.awaiting_human_resolution = payload.resolution.strip() or None
         await db.commit()
-    return await start_run(job_id, StartIn(auto_submit=payload.auto_submit), db=db, user=user)
+    return await start_run(job_id, await _retry_options(db, job_id), db=db, user=user)
+
+
+async def _retry_options(db: AsyncSession, job_id: int) -> StartIn:
+    """A retry keeps the last run's instructions and auto-submit choice."""
+    last = (
+        await db.execute(
+            select(ApplyRun).where(ApplyRun.tracked_job_id == job_id).order_by(ApplyRun.id.desc()).limit(1)
+        )
+    ).scalar_one_or_none()
+    return StartIn(instructions=last.instructions if last else None, auto_submit=bool(last and last.auto_submit))
+
+
+def is_auto_apply_request(job: TrackedJob) -> bool:
+    return (job.awaiting_human_reason or "").startswith("Auto-apply run #")
+
+
+async def requeue_after_resolution(db: AsyncSession, user: User, job: TrackedJob) -> Optional[int]:
+    """Called when a resolution is written to an auto-apply awaiting-human
+    request (job page, Needs you, MCP): queue a new attempt at the back of
+    the queue. Returns the run id, or None when nothing was queued."""
+    if job.status != "awaiting_human" or not is_auto_apply_request(job) or not (job.awaiting_human_resolution or "").strip():
+        return None
+    try:
+        r = await start_run(job.id, await _retry_options(db, job.id), db=db, user=user)
+    except HTTPException as exc:  # already queued / no URL
+        alog.event(None, "requeue_skipped", job_id=job.id, reason=str(exc.detail))
+        return None
+    alog.event(r["id"], "requeued_after_resolution", job_id=job.id)
+    return r["id"]
 
 
 @router.get("/runner")
@@ -743,7 +771,7 @@ AGENT_TOOLS: list[dict] = [
      "description": "Tell the user what you're doing (shown live on the Auto Apply page).",
      "inputSchema": _obj({"message": _S}, ["message"])},
     {"name": "ask_user",
-     "description": "Ask the user something you can't find out yourself, or — with in_browser=true — ask them to step in on the live browser when a site gives you trouble (CAPTCHA, verification code, an account you can't create, a widget or page you can't get past). Waits a few minutes for a reply. Returns their answer plus the actions they took in the browser meanwhile — or PARKED if nobody answered: the job was handed to the user with your question as the reason; stop then.",
+     "description": "Hand the job to the user and END this attempt: the job goes to their awaiting-human list with your question as the reason (put every missing answer in it), and the next attempt gets their resolution. in_browser=true when it's a site problem (CAPTCHA, verification code, an account you can't create, a widget or page you can't get past) — say exactly what and where. Returns PARKED; stop then.",
      "inputSchema": _obj({"question": _S, "in_browser": {"type": "boolean"}}, ["question"])},
     {"name": "request_submit_approval",
      "description": "Before the final submit: summarize what you entered and wait for the user. Returns 'APPROVED…' or 'REJECTED: <note>'. Not needed when auto-submit is on (returns APPROVED immediately).",
@@ -769,7 +797,7 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
         q = str(a.get("question") or "").strip()
         if not q:
             return "question is required", True
-        return await aa.wait_for_user(run_id, q, "question", label, bool(a.get("in_browser"))), False
+        return await aa.park_for_question(run_id, q, label, bool(a.get("in_browser"))), False
     if name == "request_submit_approval":
         summary = str(a.get("summary") or "").strip()
         async with Session() as db:
