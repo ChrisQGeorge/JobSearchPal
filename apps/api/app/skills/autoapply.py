@@ -72,7 +72,16 @@ RUN_TIMEOUT_SECONDS = 90 * 60
 ASK_TIMEOUT_SECONDS = 30 * 60
 TICK_SECONDS = 5
 LIVE_STATES = ("running", "awaiting_user")
-FINAL_STATES = ("submitted", "failed", "cancelled")
+# needs_human: parked — the job is at status=awaiting_human with the reason.
+# not_interested: the agent found it can't / shouldn't be applied for — the
+# job is at status=not_interested. failed: a system problem (browser, CLI),
+# the job is left alone.
+FINAL_STATES = ("submitted", "needs_human", "not_interested", "failed", "cancelled")
+# How long a question / "step in on the browser" request stays live in the
+# "Waiting for you" inbox before the run parks the job for later (per-user
+# setting; 0 = park at once). Submit approvals wait APPROVAL_TIMEOUT_SECONDS.
+DEFAULT_LIVE_WAIT_MINUTES = 3
+MAX_LIVE_WAIT_MINUTES = 30
 SOURCE = "auto_apply"
 
 # Jobs in these statuses may be moved to `applied` when a run submits.
@@ -90,7 +99,15 @@ AUTO_APPLY_PROMPT = """You are applying to a job for {applicant_name} in a real 
 THE JOB
 {job_block}
 Apply here: {apply_url}
+Original posting: {posting_url}
 
+WHEN TO MARK THE JOB "NOT INTERESTED" INSTEAD OF APPLYING
+Check these first (the job description via get_profile_section("job_description"), and the posting/apply pages as you open them). If one clearly applies, stop and call mcp__jsp__finish(status="not_interested", summary=<which condition, plus the exact words on the page that show it>). Don't apply.
+  - The posting is closed / no longer accepting applications / expired / removed / "this job is no longer available", or the apply page is gone for good.
+  - The user's own conditions:
+{not_interested_block}
+Only when it's clear from what the page or description actually says — if it's ambiguous or not stated, carry on applying.
+{previous_block}
 FILES TO UPLOAD (absolute paths — pass them to browser_file_upload exactly)
 {files_block}
 
@@ -114,10 +131,10 @@ HOW TO WORK
 6. Demographic / EEO / veteran / disability / age questions: answer from materials.demographics (map the stored value to the closest option the form offers). Where a field is missing or says "decline to answer", choose the form's "decline / prefer not to say" option. Never infer demographics from names or anything else.
 7. Upload the resume (and cover letter where there's a slot) with browser_file_upload using the paths above. Paste the cover letter text into text boxes that ask for one.
    "Autofill / fill from resume" options: use them — they save time — but NEVER trust the result. Resume parsers routinely swap job titles and employers, mangle or shift dates, merge or split roles, drop jobs, invent duplicate entries, put bullet points in the wrong role, misread degrees/schools, and mangle names, phones and addresses. After the site fills the form, go through EVERY autofilled section (snapshot each page / expand each entry) and check each field against materials.resume_text and the structured materials (work_history, education, contact, names): fix wrong values, add missing entries, delete junk or duplicate entries, and clear fields that contain text that isn't in your data. Prefer the structured materials for exact dates and names; use resume_text for descriptions. Report what you corrected with report_progress (e.g. "Autofill: fixed 2 swapped titles, removed 1 duplicate role, corrected 3 dates"). If parsing made a mess that's faster to redo, delete the parsed entries and enter them manually from the materials.
-8. When the site gives you trouble — a CAPTCHA or "verify you're human", an email/SMS code you can't get, a widget you can't operate, a page you can't get past after a few honest tries — call mcp__jsp__ask_user(question, in_browser=true) describing exactly what's wrong. The user steps in on the live browser; while they do, their clicks and choices are recorded. You get back their explanation plus the actions they took — learn from both and carry on from where they left the page (take a fresh snapshot first).
+8. When the site gives you trouble — a CAPTCHA or "verify you're human", an email/SMS code you can't get, an account you can't create or sign in to, a widget you can't operate, a page that didn't work on your one honest retry — call mcp__jsp__ask_user(question, in_browser=true) describing exactly what's wrong. If the user is around, they step in on the live browser; their clicks and choices are recorded, and you get back their explanation plus the actions they took — learn from both and carry on from where they left the page (take a fresh snapshot first). If they don't reply within a few minutes, the reply tells you the job was handed to them for later ("PARKED") — then stop at once.
 9. {submit_policy}
 10. After submitting, confirm the confirmation page/message, then call mcp__jsp__finish(status="submitted", summary, confirmation).
-11. If you are stuck — the same step failing 3 times, a dead end, the posting closed — don't loop: ask the user or call finish(status="failed", summary) explaining exactly where and why.
+11. Try each thing ONCE, plus at most one honest retry — never loop. When you can't go on and asking didn't get you unstuck (or there's nobody to ask), call finish(status="needs_human", summary) where summary says exactly what a person has to do or answer so the next attempt succeeds (e.g. "Workday asks for an employee referral ID — need it or confirmation to leave blank", "hCaptcha on the sign-in page"). The job goes to the user's "awaiting human" list with that reason; their written resolution is given to the next attempt.
 12. Site skills are ONLY for sites that gave you trouble. If (and only if) the user had to step in on a site during this run, call mcp__jsp__save_site_skill for that site before finishing: turn the user's explanation and the actions they took into a concise, reusable playbook — what the problem was, how to recognise it, and exactly how to get past it next time — merged with any existing skill for the site (keep what is still true). Never include personal data, typed values, answers or credentials. Don't write skills for sites that went smoothly.
 13. Use mcp__jsp__report_progress at milestones (logged in, page N of M, uploaded resume, ready to submit) so the user can follow along.
 """
@@ -125,7 +142,8 @@ HOW TO WORK
 SUBMIT_AFTER_APPROVAL = (
     "Before the final submit click, call mcp__jsp__request_submit_approval with a short summary of what "
     "you entered. Only click the final submit button if it returns APPROVED; if it is rejected, apply "
-    "the user's note (or stop with finish(status=\"failed\") if they say so)."
+    "the user's note (or stop with finish(status=\"needs_human\", summary=<their note>) if they say to stop). "
+    "If the approval wait times out, the reply says PARKED — stop at once."
 )
 SUBMIT_AUTOMATICALLY = (
     "The user turned on auto-submit for this run: once every page is complete and checked, click the "
@@ -612,6 +630,100 @@ async def stage_files(db, user_id: int, job: TrackedJob, run_id: int) -> dict[st
     return files
 
 
+# ---- Per-user auto-apply settings (User.preferences["auto_apply"]) -------------------
+
+def _clean_settings(raw: Any) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    try:
+        wait = int(raw.get("live_wait_minutes", DEFAULT_LIVE_WAIT_MINUTES))
+    except (TypeError, ValueError):
+        wait = DEFAULT_LIVE_WAIT_MINUTES
+    return {
+        "not_interested_conditions": str(raw.get("not_interested_conditions") or "")[:8000],
+        "live_wait_minutes": max(0, min(wait, MAX_LIVE_WAIT_MINUTES)),
+    }
+
+
+async def get_settings(db, user_id: int) -> dict:
+    from app.models.user import User
+
+    u = await db.get(User, user_id)
+    return _clean_settings(((u.preferences if u else None) or {}).get("auto_apply"))
+
+
+async def save_settings(db, user_id: int, values: dict) -> dict:
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.user import User
+
+    u = await db.get(User, user_id)
+    prefs = dict(u.preferences or {})
+    cur = _clean_settings(prefs.get("auto_apply"))
+    cur.update({k: v for k, v in values.items() if v is not None and k in cur})
+    prefs["auto_apply"] = _clean_settings(cur)
+    u.preferences = prefs
+    flag_modified(u, "preferences")
+    await db.commit()
+    return prefs["auto_apply"]
+
+
+# ---- Outcomes on the job ---------------------------------------------------------------
+
+
+async def settle_job(db, run: ApplyRun, outcome: str, reason: str) -> None:
+    """Record a run's non-submit outcome on its job: needs_human → status
+    awaiting_human with the reason (the existing awaiting-human system: job
+    page box, /jobs/human-help, the MCP tools); not_interested → status
+    not_interested. Jobs already past applying are left as they are."""
+    job = await db.get(TrackedJob, run.tracked_job_id)
+    if job is None:
+        return
+    reason = (reason or "").strip() or "(no reason given)"
+    prev = job.status
+    if outcome == "needs_human":
+        job.awaiting_human_reason = f"Auto-apply run #{run.id}: {reason}"[:8000]
+        job.awaiting_human_resolution = None
+        if prev in PRE_APPLY:
+            job.status = "awaiting_human"
+        text = f"Auto-apply needs a person: {reason}"
+    elif outcome == "not_interested":
+        if prev in PRE_APPLY:
+            job.status = "not_interested"
+        text = f"Auto-apply marked this not interested: {reason}"
+    else:
+        return
+    db.add(ApplicationEvent(
+        tracked_job_id=job.id,
+        event_type="status_change" if prev != job.status else "note",
+        event_date=now_utc(),
+        details_md=text + (f" — moved from `{prev}` to `{job.status}`" if prev != job.status else ""),
+    ))
+
+
+# Runs the server ended itself (parked after an unanswered wait): the stream
+# loop stops for these just like for a cancel.
+_STOPPED: set[int] = set()
+
+
+async def park_run(run_id: int, reason: str) -> None:
+    async with _session_factory()() as db:
+        run = await db.get(ApplyRun, run_id)
+        if run is None or run.state in FINAL_STATES:
+            return
+        run.state, run.finished_at = "needs_human", now_utc()
+        run.pending_question = None
+        run.error_message = reason[:4000]
+        res = dict(run.result or {})
+        res.pop("awaiting", None)
+        res.pop("in_browser", None)
+        res["summary"] = reason[:4000]
+        run.result = res
+        await settle_job(db, run, "needs_human", reason)
+        await db.commit()
+    _STOPPED.add(run_id)
+    alog.event(run_id, "parked", reason=reason)
+    await add_step(run_id, "finish", {"status": "needs_human", "summary": reason})
+
+
 async def build_prompt(db, run: ApplyRun, job: TrackedJob, materials: dict) -> str:
     from app.skills.prompt_registry import render_prompt
 
@@ -636,6 +748,15 @@ async def build_prompt(db, run: ApplyRun, job: TrackedJob, materials: dict) -> s
     ).scalars().all()
     job_info = materials["job"]
     files = materials["files"]
+    settings = await get_settings(db, run.user_id)
+    conditions = [ln.strip() for ln in (settings["not_interested_conditions"] or "").splitlines() if ln.strip()]
+    previous = ""
+    if (job.awaiting_human_reason or "").strip() or (job.awaiting_human_resolution or "").strip():
+        previous = (
+            "\nAN EARLIER ATTEMPT NEEDED A PERSON — use their resolution\n"
+            f"  What was needed: {(job.awaiting_human_reason or '(not recorded)').strip()}\n"
+            f"  The user's resolution: {(job.awaiting_human_resolution or '(none written — ask if it still blocks you)').strip()}\n"
+        )
     return render_prompt("auto_apply", dict(
         applicant_name=(materials["contact"].get("full_name") or "the applicant"),
         job_block="\n".join(
@@ -645,6 +766,9 @@ async def build_prompt(db, run: ApplyRun, job: TrackedJob, materials: dict) -> s
             ) if v
         ),
         apply_url=url or "(none — find the posting from the job details)",
+        posting_url=job.source_url or "(none)",
+        not_interested_block="\n".join(f"      - {c}" for c in conditions) or "      (none set)",
+        previous_block=previous,
         files_block="\n".join(f"  {k}: {v}" for k, v in files.items()) or "  (no documents generated for this job)",
         skills_block="\n\n".join(skills) or "  (nothing yet — you'll write the first skill for this site)",
         credentials_block="\n".join(
@@ -764,8 +888,14 @@ async def wait_for_user(
         except BrowserError:
             return []
 
-    deadline = time.monotonic() + ASK_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
+    if kind == "approval":
+        wait_s = ASK_TIMEOUT_SECONDS
+    else:
+        async with _session_factory()() as db:
+            run = await db.get(ApplyRun, run_id)
+            wait_s = (await get_settings(db, run.user_id))["live_wait_minutes"] * 60
+    deadline = time.monotonic() + wait_s
+    while True:
         await asyncio.sleep(2)
         async with _session_factory()() as db:
             run = await db.get(ApplyRun, run_id)
@@ -776,6 +906,8 @@ async def wait_for_user(
             alog.event(run_id, "wait_cancelled", ask_kind=kind)
             return "The user cancelled this run. Stop immediately — make no more browser actions."
         if answer is None:
+            if time.monotonic() >= deadline:
+                break
             continue
         events = await stop_recording()
         actions = summarize_actions(events)
@@ -819,17 +951,19 @@ async def wait_for_user(
                 f"save_site_skill for {intervention['domain']} so this goes smoothly next time."
             )
         return reply
+    # Nobody answered in time: hand the job to the user for later (status
+    # awaiting_human with the question as the reason) and let the queue move on.
     await stop_recording()
-    alog.event(run_id, "error", where="wait_for_user", error=f"No answer after {ASK_TIMEOUT_SECONDS}s")
-    async with _session_factory()() as db:
-        run = await db.get(ApplyRun, run_id)
-        if run is not None and run.state == "awaiting_user":
-            run.state = "running"
-            run.pending_question = None
-            await db.commit()
+    alog.event(run_id, "wait_timeout", ask_kind=kind, waited_s=wait_s)
+    if kind == "approval":
+        reason = ("Ready to submit, but nobody approved it in time. What the agent had entered:\n"
+                  + question.split("\n\n", 1)[-1])
+    else:
+        reason = question
+    await park_run(run_id, reason)
     return (
-        f"No answer after {ASK_TIMEOUT_SECONDS // 60} minutes. Call finish(status=\"failed\") explaining "
-        "what you were waiting for, so the user can resume later."
+        "PARKED: the user isn't available. The job was handed to them with your question as the reason; "
+        "the next attempt gets their resolution. Stop now — make no more tool calls."
     )
 
 
@@ -906,15 +1040,19 @@ async def finish_run(run_id: int, status: str, summary: str, confirmation: Optio
         if status == "submitted" and not (run.auto_submit or (run.result or {}).get("approved")):
             return (
                 "Not recorded: the user hasn't approved submitting. Call request_submit_approval first "
-                "(or finish with status=\"failed\" if you didn't submit)."
+                "(or finish with status=\"needs_human\" if you didn't submit)."
             )
-        run.state = "submitted" if status == "submitted" else "failed"
+        if status == "failed":  # older wording: anything short of a submit needs the user
+            status = "needs_human"
+        run.state = status
         run.finished_at = now_utc()
+        run.pending_question = None
         res = dict(run.result or {})
         res.update(summary=(summary or "")[:4000], confirmation=(confirmation or "")[:500] or None)
         run.result = res
         if status != "submitted":
             run.error_message = (summary or "")[:4000]
+            await settle_job(db, run, status, summary)
         job = await db.get(TrackedJob, run.tracked_job_id)
         if status == "submitted" and job is not None:
             prev = job.status
@@ -1038,6 +1176,11 @@ async def execute(run_id: int) -> None:
             if run_id in _CANCELLED:
                 alog.event(run_id, "cancelled", where="stream")
                 break
+            if run_id in _STOPPED:
+                # Parked by the server: don't let the agent keep driving the
+                # browser after its outcome is recorded.
+                alog.event(run_id, "stopped", where="stream")
+                break
             t = ev.get("type")
             if t == "system" and ev.get("subtype") == "init":
                 servers = ev.get("mcp_servers") or []
@@ -1111,12 +1254,19 @@ async def execute(run_id: int) -> None:
                 run.state = "cancelled"
                 run.finished_at = run.finished_at or now_utc()
             elif run.state in LIVE_STATES:
-                run.state = "failed"
                 run.finished_at = now_utc()
-                run.error_message = (
-                    "The agent stopped without reporting a result."
-                    + (f" Last error: {last_error}" if last_error else "")
-                )[:4000]
+                if last_error:
+                    # A system problem (CLI / model / connection), not this job's
+                    # fault: the run failed, the job is left as it was.
+                    run.state = "failed"
+                    run.error_message = f"The agent stopped with an error: {last_error}"[:4000]
+                else:
+                    run.state = "needs_human"
+                    run.error_message = (
+                        "The agent stopped without reporting a result — check the run's steps / log for "
+                        "where it got to, then apply by hand or re-queue."
+                    )
+                    await settle_job(db, run, "needs_human", run.error_message)
             run.pending_question = None
             await db.commit()
             res = dict(run.result or {})
@@ -1127,6 +1277,7 @@ async def execute(run_id: int) -> None:
         else:
             res, user_id = {}, None
     _CANCELLED.discard(run_id)
+    _STOPPED.discard(run_id)
     alog.forget(run_id)
 
     # Skills come only from interventions: any site the user had to help on

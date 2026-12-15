@@ -264,6 +264,71 @@ async def cancel_run(run_id: int, db: AsyncSession = Depends(get_db), user: User
     return _run_out(r)
 
 
+class SettingsIn(BaseModel):
+    not_interested_conditions: Optional[str] = Field(default=None, max_length=8000)
+    live_wait_minutes: Optional[int] = Field(default=None, ge=0, le=aa.MAX_LIVE_WAIT_MINUTES)
+
+
+@router.get("/settings")
+async def read_settings(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    return await aa.get_settings(db, user.id)
+
+
+@router.put("/settings")
+async def put_settings(
+    payload: SettingsIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    return await aa.save_settings(db, user.id, payload.model_dump())
+
+
+@router.get("/needs-you")
+async def needs_you(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> list[dict]:
+    """Jobs auto-apply handed to the user (status=awaiting_human with an
+    auto-apply reason), newest first, with the run that parked them."""
+    rows = (
+        await db.execute(
+            select(TrackedJob.id, TrackedJob.title, Organization.name, TrackedJob.awaiting_human_reason,
+                   TrackedJob.awaiting_human_resolution, TrackedJob.updated_at)
+            .outerjoin(Organization, Organization.id == TrackedJob.organization_id)
+            .where(TrackedJob.user_id == user.id, TrackedJob.deleted_at.is_(None),
+                   TrackedJob.status == "awaiting_human",
+                   TrackedJob.awaiting_human_reason.like("Auto-apply run #%"))
+            .order_by(TrackedJob.updated_at.desc())
+        )
+    ).all()
+    live = {
+        jid for (jid,) in (await db.execute(
+            select(ApplyRun.tracked_job_id).where(
+                ApplyRun.user_id == user.id, ApplyRun.state.in_(("queued", *aa.LIVE_STATES)))
+        )).all()
+    }
+    return [
+        {"job_id": r[0], "job_title": r[1], "company": r[2], "reason": r[3], "resolution": r[4],
+         "updated_at": r[5], "queued": r[0] in live}
+        for r in rows
+    ]
+
+
+class RetryIn(BaseModel):
+    resolution: Optional[str] = Field(default=None, max_length=8000)
+    auto_submit: bool = False
+
+
+@router.post("/jobs/{job_id:int}/retry")
+async def retry_job(
+    job_id: int, payload: RetryIn, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict:
+    """Save the resolution to the job's awaiting-human request (the next run
+    reads it) and queue one new attempt."""
+    job = await db.get(TrackedJob, job_id)
+    if job is None or job.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if payload.resolution is not None:
+        job.awaiting_human_resolution = payload.resolution.strip() or None
+        await db.commit()
+    return await start_run(job_id, StartIn(auto_submit=payload.auto_submit), db=db, user=user)
+
+
 @router.get("/runner")
 async def runner(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
     """What the runner is doing (from the runner itself) next to what the DB
@@ -678,14 +743,14 @@ AGENT_TOOLS: list[dict] = [
      "description": "Tell the user what you're doing (shown live on the Auto Apply page).",
      "inputSchema": _obj({"message": _S}, ["message"])},
     {"name": "ask_user",
-     "description": "Ask the user something you can't find out yourself, or — with in_browser=true — ask them to step in on the live browser when a site gives you trouble (CAPTCHA, verification code, a widget or page you can't get past). Blocks until they reply (up to 30 min). Returns their answer plus the actions they took in the browser meanwhile.",
+     "description": "Ask the user something you can't find out yourself, or — with in_browser=true — ask them to step in on the live browser when a site gives you trouble (CAPTCHA, verification code, an account you can't create, a widget or page you can't get past). Waits a few minutes for a reply. Returns their answer plus the actions they took in the browser meanwhile — or PARKED if nobody answered: the job was handed to the user with your question as the reason; stop then.",
      "inputSchema": _obj({"question": _S, "in_browser": {"type": "boolean"}}, ["question"])},
     {"name": "request_submit_approval",
      "description": "Before the final submit: summarize what you entered and wait for the user. Returns 'APPROVED…' or 'REJECTED: <note>'. Not needed when auto-submit is on (returns APPROVED immediately).",
      "inputSchema": _obj({"summary": _S}, ["summary"])},
     {"name": "finish",
-     "description": "End the run. status: submitted (only after a real submit + confirmation) | failed (explain where and why in summary).",
-     "inputSchema": _obj({"status": {"type": "string", "enum": ["submitted", "failed"]}, "summary": _S, "confirmation": _S},
+     "description": "End the run. status: submitted (only after a real submit + confirmation) | needs_human (you can't finish: summary = exactly what a person must do or answer; the job goes to the user's awaiting-human list) | not_interested (the posting is closed / can't be applied for, or one of the user's not-interested conditions clearly applies: summary = which one + the words on the page that show it).",
+     "inputSchema": _obj({"status": {"type": "string", "enum": ["submitted", "needs_human", "not_interested"]}, "summary": _S, "confirmation": _S},
                          ["status", "summary"])},
 ]
 _TOOL_NAMES = {t["name"] for t in AGENT_TOOLS}
@@ -719,8 +784,10 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
         return await aa.wait_for_user(run_id, f"Ready to submit?\n\n{summary}", "approval", label), False
     if name == "finish":
         status = a.get("status")
-        if status not in ("submitted", "failed"):
-            return "status must be submitted or failed", True
+        if status not in ("submitted", "needs_human", "not_interested", "failed"):
+            return "status must be submitted, needs_human or not_interested", True
+        if status != "submitted" and not str(a.get("summary") or "").strip():
+            return "summary is required: say what a person must do / why it's not worth applying", True
         return await aa.finish_run(run_id, status, str(a.get("summary") or ""), a.get("confirmation")), False
 
     async with Session() as db:

@@ -18,7 +18,7 @@ type Run = {
   job_id: number;
   job_title: string | null;
   company: string | null;
-  state: "queued" | "running" | "awaiting_user" | "submitted" | "failed" | "cancelled";
+  state: "queued" | "running" | "awaiting_user" | "submitted" | "needs_human" | "not_interested" | "failed" | "cancelled";
   apply_url: string | null;
   instructions: string | null;
   auto_submit: boolean;
@@ -101,9 +101,28 @@ const STATE_STYLE: Record<string, string> = {
   running: "border-corp-accent/50 text-corp-accent",
   awaiting_user: "border-amber-500/50 text-amber-300",
   submitted: "border-green-500/50 text-green-300",
+  needs_human: "border-green-500/60 text-green-300",
+  not_interested: "border-corp-border text-corp-muted",
   failed: "border-corp-danger/50 text-corp-danger",
   cancelled: "border-corp-border text-corp-muted",
 };
+const STATE_LABEL: Record<string, string> = {
+  awaiting_user: "waiting for you",
+  needs_human: "awaiting human",
+  not_interested: "not interested",
+};
+const stateLabel = (s: string) => STATE_LABEL[s] ?? s.replace("_", " ");
+
+type NeedsYou = {
+  job_id: number;
+  job_title: string | null;
+  company: string | null;
+  reason: string | null;
+  resolution: string | null;
+  updated_at: string | null;
+  queued: boolean;
+};
+type Settings = { not_interested_conditions: string; live_wait_minutes: number };
 
 function when(iso: string | null | undefined): string {
   if (!iso) return "—";
@@ -115,7 +134,7 @@ function errText(e: unknown, fallback: string): string {
   return e instanceof ApiError ? e.info.message : fallback;
 }
 
-type Tab = "runs" | "logins" | "skills" | "answers";
+type Tab = "runs" | "rules" | "logins" | "skills" | "answers";
 
 // useSearchParams (?run=) needs a Suspense boundary for the static build.
 export default function AutoApplyRoute() {
@@ -224,6 +243,10 @@ function AutoApplyPage() {
           ))}
         </section>
       ) : null}
+      <NeedsYouSection
+        refreshKey={runs.filter((r) => r.state === "needs_human" || r.state === "queued").length}
+        onRetried={loadRuns}
+      />
 
       <div className={`grid gap-4 ${showQueue ? "xl:grid-cols-[minmax(0,1fr)_360px]" : ""}`}>
         <BrowserPanel queueShown={showQueue} onToggleQueue={toggleQueue} />
@@ -243,6 +266,7 @@ function AutoApplyPage() {
         {(
           [
             ["runs", "Runs"],
+            ["rules", "Rules"],
             ["logins", "Site logins"],
             ["skills", "Site skills"],
             ["answers", "Answer bank"],
@@ -284,7 +308,7 @@ function AutoApplyPage() {
               >
                 <div className="flex items-center gap-2">
                   <span className={`px-1.5 rounded border text-[10px] ${STATE_STYLE[r.state]}`}>
-                    {r.state.replace("_", " ")}
+                    {stateLabel(r.state)}
                   </span>
                   <span className="truncate flex-1">{r.job_title ?? `Job #${r.job_id}`}</span>
                 </div>
@@ -323,6 +347,7 @@ function AutoApplyPage() {
           )}
         </div>
       ) : null}
+      {tab === "rules" ? <RulesPanel /> : null}
       {tab === "logins" ? <LoginsPanel /> : null}
       {tab === "skills" ? <SkillsPanel /> : null}
       {tab === "answers" ? <AnswersPanel /> : null}
@@ -683,7 +708,7 @@ function QueuePanel({ runs, onQueued }: { runs: Run[]; onQueued: (runIds: number
                   ) : null}
                   {r ? (
                     <span className={`text-[10px] px-1 rounded border ${STATE_STYLE[r.state]}`}>
-                      auto-apply: {r.state.replace("_", " ")}
+                      auto-apply: {stateLabel(r.state)}
                     </span>
                   ) : null}
                 </span>
@@ -913,7 +938,7 @@ function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }
       <section className="jsp-card p-3 space-y-1.5">
         <div className="flex items-center gap-2 flex-wrap">
           <span className={`text-[11px] px-1.5 py-0.5 rounded border ${STATE_STYLE[run.state]}`}>
-            {run.state.replace("_", " ")}
+            {stateLabel(run.state)}
           </span>
           <Link href={`/jobs/${run.job_id}`} className="text-sm font-medium hover:text-corp-accent">
             {run.job_title ?? `Job #${run.job_id}`}
@@ -942,7 +967,16 @@ function RunPanel({ runId, onChanged }: { runId: number; onChanged: () => void }
         ) : null}
         {run.confirmation ? <div className="text-xs text-green-300">Confirmation: {run.confirmation}</div> : null}
         {run.summary ? <div className="text-xs whitespace-pre-wrap">{run.summary}</div> : null}
-        {run.error && run.state !== "submitted" ? (
+        {run.state === "needs_human" ? (
+          <div className="text-xs text-green-300">
+            Handed to you: the job is at “awaiting human” with this reason. Write a resolution under{" "}
+            <strong>Needs you</strong> at the top (or on the job&apos;s page) and retry — the next attempt reads it.
+          </div>
+        ) : null}
+        {run.state === "not_interested" ? (
+          <div className="text-xs text-corp-muted">The job was moved to “not interested”.</div>
+        ) : null}
+        {run.error && run.state !== "submitted" && run.error !== run.summary ? (
           <div className="text-xs text-corp-danger whitespace-pre-wrap">{run.error}</div>
         ) : null}
       </section>
@@ -1291,6 +1325,179 @@ function SkillEditor(props: {
 }
 
 // ---- Answer bank -------------------------------------------------------------------
+
+// Jobs a run handed to the user (status=awaiting_human, reason from the
+// run). Write the resolution and retry: the next attempt reads it.
+function NeedsYouSection({ refreshKey, onRetried }: { refreshKey: number; onRetried: () => void }) {
+  const [rows, setRows] = useState<NeedsYou[]>([]);
+  const [open, setOpen] = useState(true);
+  const load = useCallback(async () => {
+    setRows(await api.get<NeedsYou[]>("/api/v1/autoapply/needs-you").catch(() => []));
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load, refreshKey]);
+  if (!rows.length) return null;
+  return (
+    <section className="mb-4">
+      <button
+        className="text-sm uppercase tracking-wider text-green-300 mb-2 flex items-center gap-2"
+        onClick={() => setOpen((v) => !v)}
+      >
+        {open ? "▾" : "▸"} Needs you ({rows.length})
+        <span className="normal-case tracking-normal text-[11px] text-corp-muted">
+          jobs auto-apply couldn&apos;t finish alone — each tried once
+        </span>
+      </button>
+      {open ? (
+        <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
+          {rows.map((r) => (
+            <NeedsYouCard
+              key={r.job_id}
+              row={r}
+              onDone={() => {
+                void load();
+                onRetried();
+              }}
+            />
+          ))}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function NeedsYouCard({ row, onDone }: { row: NeedsYou; onDone: () => void }) {
+  const [res, setRes] = useState(row.resolution ?? "");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  async function run(kind: "retry" | "save" | "not_interested") {
+    setBusy(true);
+    setMsg(null);
+    try {
+      if (kind === "retry") {
+        await api.post(`/api/v1/autoapply/jobs/${row.job_id}/retry`, { resolution: res });
+      } else if (kind === "save") {
+        await api.put(`/api/v1/jobs/${row.job_id}`, { awaiting_human_resolution: res.trim() || null });
+        setMsg("Saved.");
+      } else {
+        await api.put(`/api/v1/jobs/${row.job_id}`, { status: "not_interested" });
+      }
+      if (kind !== "save") onDone();
+    } catch (e) {
+      setMsg(errText(e, "Request failed."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="jsp-card p-3 border-l-4 border-l-green-500 bg-green-500/5 space-y-2">
+      <div className="text-xs">
+        <Link href={`/jobs/${row.job_id}`} className="font-medium hover:text-corp-accent">
+          {row.job_title ?? `Job #${row.job_id}`}
+        </Link>
+        {row.company ? <span className="text-corp-muted"> · {row.company}</span> : null}
+        {row.queued ? <span className="ml-2 text-corp-accent">retry queued</span> : null}
+      </div>
+      <div className="text-xs whitespace-pre-wrap">{row.reason}</div>
+      <textarea
+        className="jsp-input text-xs min-h-[56px]"
+        placeholder="Resolution for the next attempt — the answer it needed, or what you did (e.g. 'Referral ID: none, leave blank', 'Account created — sign in with the stored login')."
+        value={res}
+        onChange={(e) => setRes(e.target.value)}
+        disabled={busy}
+      />
+      <div className="flex flex-wrap items-center gap-2">
+        <button className="jsp-btn-primary text-xs" disabled={busy || row.queued} onClick={() => run("retry")}>
+          Save &amp; retry
+        </button>
+        <button className="jsp-btn-ghost text-xs" disabled={busy} onClick={() => run("save")}>
+          Save only
+        </button>
+        <button className="jsp-btn-ghost text-xs" disabled={busy} onClick={() => run("not_interested")}>
+          Not interested
+        </button>
+        <Link href={`/jobs/${row.job_id}`} className="text-xs text-corp-muted hover:text-corp-accent">
+          Apply by hand →
+        </Link>
+        {msg ? <span className="text-xs text-corp-muted">{msg}</span> : null}
+      </div>
+    </div>
+  );
+}
+
+function RulesPanel() {
+  const [s, setS] = useState<Settings | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api
+      .get<Settings>("/api/v1/autoapply/settings")
+      .then(setS)
+      .catch((e) => setMsg(errText(e, "Couldn't load the rules.")));
+  }, []);
+  async function save() {
+    if (!s) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      setS(await api.put<Settings>("/api/v1/autoapply/settings", s));
+      setMsg("Saved — applies to runs that start from now on.");
+    } catch (e) {
+      setMsg(errText(e, "Save failed."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (!s) return <p className="text-xs text-corp-muted">{msg ?? "Loading…"}</p>;
+  return (
+    <div className="space-y-3 max-w-3xl">
+      <section className="jsp-card p-3 space-y-2">
+        <h3 className="text-sm font-medium">Not-interested conditions</h3>
+        <p className="text-xs text-corp-muted">
+          One per line, in plain words. Before applying, the agent checks the job against these; when one clearly
+          applies it moves the job to <strong>not interested</strong> (quoting what it saw) instead of applying.
+          Closed postings (“no longer accepting applications”) are always marked not interested.
+        </p>
+        <textarea
+          className="jsp-input text-sm min-h-[140px] font-mono"
+          placeholder={"Fail if the LinkedIn job page says onsite or hybrid
+Fail if the posting requires an active security clearance
+Fail if the salary range tops out under $120k"}
+          value={s.not_interested_conditions}
+          onChange={(e) => setS({ ...s, not_interested_conditions: e.target.value })}
+        />
+      </section>
+      <section className="jsp-card p-3 space-y-2">
+        <h3 className="text-sm font-medium">When the agent gets stuck</h3>
+        <p className="text-xs text-corp-muted">
+          Each job is tried once. A question or a “step in on the browser” request (CAPTCHA, an account it can&apos;t
+          create…) shows under <strong>Waiting for you</strong> for this long; if nobody answers, the job goes to{" "}
+          <strong>awaiting human</strong> with the reason and the queue moves on. 0 = hand it over at once. Submit
+          approvals wait up to 30 minutes.
+        </p>
+        <label className="text-xs text-corp-muted flex items-center gap-2">
+          Wait for me
+          <input
+            type="number"
+            min={0}
+            max={30}
+            className="jsp-input text-sm w-20"
+            value={s.live_wait_minutes}
+            onChange={(e) => setS({ ...s, live_wait_minutes: Math.max(0, Math.min(30, Number(e.target.value) || 0)) })}
+          />
+          minutes
+        </label>
+      </section>
+      <div className="flex items-center gap-2">
+        <button className="jsp-btn-primary text-sm" disabled={busy} onClick={save}>
+          Save rules
+        </button>
+        {msg ? <span className="text-xs text-corp-muted">{msg}</span> : null}
+      </div>
+    </div>
+  );
+}
 
 function AnswersPanel() {
   const [rows, setRows] = useState<QA[]>([]);
