@@ -829,6 +829,7 @@ async def auto_archive_execute(
     for label, (target, rows) in by_bucket.items():
         for j in rows:
             prev_status = j.status
+            j._status_source = "auto_archive"  # type: ignore[attr-defined]
             j.status = target
             verb = "Auto-closed as ghosted" if target == "ghosted" else "Auto-archived"
             db.add(
@@ -895,6 +896,7 @@ async def create_job(
         )
 
     job = TrackedJob(user_id=user.id, **data)
+    job._status_source = "user"  # type: ignore[attr-defined]  (status history)
     db.add(job)
     await db.flush()
 
@@ -1089,6 +1091,7 @@ async def _update_job_once(
 
     prior_status = job.status
     prior_resolution = (job.awaiting_human_resolution or "").strip()
+    job._status_source = "user"  # type: ignore[attr-defined]  (status history)
     for k, v in data.items():
         setattr(job, k, v)
 
@@ -1303,12 +1306,15 @@ async def undo_bulk_change(
     ).scalars().all()
     restored = changed_since = 0
     now = datetime.now(tz=timezone.utc)
+    undone_ids: list[int] = []
     for job in jobs:
         b = by_id[job.id]
         if job.status != op["status"]:
             changed_since += 1
             continue
+        job._status_source = "undo"  # type: ignore[attr-defined]
         job.status = b["status"]
+        undone_ids.append(job.id)
         job.date_applied = date.fromisoformat(b["date_applied"]) if b["date_applied"] else None
         job.date_closed = date.fromisoformat(b["date_closed"]) if b["date_closed"] else None
         db.add(
@@ -1320,6 +1326,22 @@ async def undo_bulk_change(
             )
         )
         restored += 1
+    if undone_ids:
+        # The bulk change didn't really happen: keep its history rows for
+        # the record, but stop counting them as stages reached.
+        from app.models.jobs import JobStatusChange
+
+        await db.execute(
+            update(JobStatusChange)
+            .where(
+                JobStatusChange.tracked_job_id.in_(undone_ids),
+                JobStatusChange.to_status == op["status"],
+                JobStatusChange.changed_at >= datetime.fromisoformat(op["at"]) - timedelta(seconds=5),
+                JobStatusChange.source == "user",
+            )
+            .values(undone=True)
+            .execution_options(synchronize_session=False)
+        )
     await db.commit()
     stack.remove(op)
     return {
@@ -4689,6 +4711,7 @@ async def import_jobs_from_xlsx(
 
         try:
             job = TrackedJob(**payload)
+            job._status_source = "import"  # type: ignore[attr-defined]
             db.add(job)
             await db.flush()
             db.add(

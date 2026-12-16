@@ -914,6 +914,7 @@ async def _apply_records(db, user_id: int, records: list[dict], report: dict) ->
         movable = PRE_APPLY if target == "applied" else PRE_APPLY - {"not_interested", "archived"}
         prev = job.status
         if prev in movable and prev != target:
+            job._status_source = "sol"  # type: ignore[attr-defined]  (status history)
             job.status = target
             if target == "applied" and job.date_applied is None:
                 job.date_applied = rec["at_dt"].date()

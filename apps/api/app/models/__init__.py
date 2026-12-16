@@ -33,9 +33,13 @@ from app.models.jobs import (
     InterviewArtifact,
     InterviewRound,
     JobFetchQueue,
+    JobStatusChange,
     Organization,
     TrackedJob,
 )
+
+# Registers the session hook that records every job status change.
+import app.core.status_history  # noqa: E402,F401
 from app.models.documents import (
     CoverLetterSnippet,
     DocumentEdit,
@@ -77,6 +81,7 @@ __all__ = [
     "ResumeProfile",
     "Organization",
     "TrackedJob",
+    "JobStatusChange",
     "ApplicationEvent",
     "InterviewRound",
     "InterviewArtifact",

@@ -123,6 +123,33 @@ class ApplicationEvent(Base, IdMixin, TimestampMixin):
     attachments: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
 
 
+class JobStatusChange(Base, IdMixin):
+    """Every status a tracked job has been in, in order — the job's stage
+    history. Written automatically for every status change made through
+    the ORM (app/core/status_history.py), so a job that was applied,
+    interviewed and then lost still counts as applied + interviewed.
+    Rows before migration 0039 were reconstructed from the activity log."""
+
+    __tablename__ = "job_status_changes"
+
+    tracked_job_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("tracked_jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    from_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    to_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # user | auto_archive | auto_apply | email | sol | import | undo | app |
+    # backfill_* (reconstructed by the migration).
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="app")
+    # A bulk change that was undone — kept for the record, not counted.
+    undone: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    __table_args__ = (Index("ix_job_status_changes_user_status", "user_id", "to_status"),)
+
+
 class InterviewRound(Base, IdMixin, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "interview_rounds"
 

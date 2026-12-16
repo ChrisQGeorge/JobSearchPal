@@ -333,6 +333,7 @@ async def apply_to_job(
     """Move `job` to `new_status` (if given) and log the email as an
     ApplicationEvent. Shared by manual confirmation and automation."""
     if new_status and new_status != job.status:
+        job._status_source = "email"  # type: ignore[attr-defined]  (status history)
         job.status = new_status
         if new_status == "applied" and job.date_applied is None:
             from datetime import date as _date

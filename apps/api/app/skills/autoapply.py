@@ -670,6 +670,7 @@ async def settle_job(db, run: ApplyRun, outcome: str, reason: str) -> None:
         return
     reason = (reason or "").strip() or "(no reason given)"
     prev = job.status
+    job._status_source = "auto_apply"  # type: ignore[attr-defined]
     if outcome == "needs_human":
         job.awaiting_human_reason = f"Auto-apply run #{run.id}: {reason}"[:8000]
         job.awaiting_human_resolution = None
@@ -1095,6 +1096,7 @@ async def finish_run(run_id: int, status: str, summary: str, confirmation: Optio
         if status == "submitted" and job is not None:
             prev = job.status
             if prev in PRE_APPLY:
+                job._status_source = "auto_apply"  # type: ignore[attr-defined]
                 job.status = "applied"
                 if job.date_applied is None:
                     job.date_applied = now_utc().date()

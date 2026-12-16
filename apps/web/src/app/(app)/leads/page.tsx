@@ -64,6 +64,8 @@ type Lead = {
   has_description?: boolean | null;
   // Hide-duplicates view: other leads with the same title + company.
   duplicates?: number;
+  // Same title + company as a job you applied to at some point.
+  applied_before?: boolean;
 };
 
 // One input row of a Bright Data keyword-discovery query — the same
@@ -533,13 +535,25 @@ export default function LeadsPage() {
   // Collapse leads with the same title + company to one (the newest).
   // Remembered per browser.
   const [dedupe, setDedupe] = useState(false);
+  // Leave out leads that match (title + company) a job you've applied to
+  // before — whatever that job's status is now. Remembered per browser.
+  const [hideApplied, setHideApplied] = useState(false);
   useEffect(() => {
     try {
       if (window.localStorage.getItem("jsp:leads:dedupe") === "1") setDedupe(true);
+      if (window.localStorage.getItem("jsp:leads:hideApplied") === "1") setHideApplied(true);
     } catch {
       /* storage blocked */
     }
   }, []);
+  function toggleHideApplied(v: boolean) {
+    setHideApplied(v);
+    try {
+      window.localStorage.setItem("jsp:leads:hideApplied", v ? "1" : "0");
+    } catch {
+      /* storage blocked */
+    }
+  }
   function toggleDedupe(v: boolean) {
     setDedupe(v);
     try {
@@ -622,6 +636,7 @@ export default function LeadsPage() {
       remote_only: remoteOnly,
       use_filters: true,
       dedupe,
+      hide_applied: hideApplied,
     };
   }
 
@@ -637,6 +652,7 @@ export default function LeadsPage() {
       if (debouncedSearch) params.set("q", debouncedSearch);
       if (remoteOnly) params.set("remote_only", "true");
       if (dedupe) params.set("dedupe", "true");
+      if (hideApplied) params.set("hide_applied", "true");
       params.set("use_filters", "true");
       params.set("offset", String(pageArg * pageSize));
       params.set("limit", String(pageSize));
@@ -703,7 +719,7 @@ export default function LeadsPage() {
     if (page !== 0) setPage(0);
     else void loadLeads(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stateFilter, sourceFilter, remoteOnly, dedupe, debouncedSearch, pageSize, filtersVersion]);
+  }, [stateFilter, sourceFilter, remoteOnly, dedupe, hideApplied, debouncedSearch, pageSize, filtersVersion]);
 
   // Skips its first run: the filters effect above already loads page 0 on
   // mount (both used to fire — two identical, expensive page queries).
@@ -1091,6 +1107,18 @@ export default function LeadsPage() {
             />
             Hide duplicates
           </label>
+          <label
+            className="text-xs flex items-center gap-1.5 text-corp-muted self-end pb-2"
+            title="Leave out leads with the exact title and company of a job you applied to before — even if that job was later lost, ghosted or archived. They're also left out of “select all” add / dismiss."
+          >
+            <input
+              type="checkbox"
+              className="accent-corp-accent"
+              checked={hideApplied}
+              onChange={(e) => toggleHideApplied(e.target.checked)}
+            />
+            Hide jobs I&apos;ve applied to before
+          </label>
           <button
             type="button"
             className="jsp-btn-ghost text-xs self-end"
@@ -1324,6 +1352,14 @@ function LeadRow({
             <span className="text-sm block truncate">{lead.title}</span>
           )}
           <span className="text-[11px] text-corp-muted truncate block">
+            {lead.applied_before ? (
+              <span
+                className="mr-1.5 px-1 rounded border border-amber-500/60 text-amber-300"
+                title="Same title and company as a job you applied to before"
+              >
+                applied before
+              </span>
+            ) : null}
             {lead.duplicates ? (
               <span
                 className="mr-1.5 px-1 rounded border border-corp-border text-corp-text"

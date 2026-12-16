@@ -209,18 +209,42 @@ class FunnelBySourceRowOut(BaseModel):
     stages: list[FunnelStageOut]
 
 
-# The funnel stages, in order, plus the set of TrackedJob statuses that
-# count as "having reached" that stage. A row "reaches" a later stage if
-# its current status OR any historical event has been at that stage; we
-# approximate via current-status-or-later because we don't track full
-# status history (yet).
+# Per-source funnel stages, from the job status history: a job counts for
+# every stage it ever reached (an application later lost still counts as
+# applied / interviewed).
 _FUNNEL_STAGES: list[tuple[str, set[str]]] = [
-    ("applied", {"applied", "phone_screen", "take_home", "onsite", "final_round", "offer", "hired"}),
-    ("phone_screen", {"phone_screen", "take_home", "onsite", "final_round", "offer", "hired"}),
-    ("onsite", {"onsite", "final_round", "offer", "hired"}),
-    ("offer", {"offer", "hired"}),
-    ("hired", {"hired"}),
+    ("applied", {"applied", "responded", "screening", "interviewing", "assessment", "offer", "won"}),
+    ("responded", {"responded", "screening", "interviewing", "assessment", "offer", "won"}),
+    ("interviewing", {"interviewing", "offer", "won"}),
+    ("offer", {"offer", "won"}),
+    ("won", {"won"}),
 ]
+
+
+async def _load_pipeline_rows(db: AsyncSession, user_id: int, with_source: bool = False):
+    """(jobs, history) for the user's live jobs. jobs: (id, status,
+    date_applied[, source_platform]); history: (job_id, to_status,
+    changed_at, source), undone rows excluded."""
+    from app.models.jobs import JobStatusChange
+
+    cols = [TrackedJob.id, TrackedJob.status, TrackedJob.date_applied]
+    if with_source:
+        cols.append(TrackedJob.source_platform)
+    jobs = (
+        await db.execute(
+            select(*cols).where(TrackedJob.user_id == user_id, TrackedJob.deleted_at.is_(None))
+        )
+    ).all()
+    history = (
+        await db.execute(
+            select(JobStatusChange.tracked_job_id, JobStatusChange.to_status,
+                   JobStatusChange.changed_at, JobStatusChange.source)
+            .join(TrackedJob, TrackedJob.id == JobStatusChange.tracked_job_id)
+            .where(JobStatusChange.user_id == user_id, JobStatusChange.undone.is_(False),
+                   TrackedJob.deleted_at.is_(None))
+        )
+    ).all()
+    return jobs, history
 
 
 @router.get("/funnel-by-source", response_model=list[FunnelBySourceRowOut])
@@ -228,65 +252,63 @@ async def funnel_by_source(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> list[FunnelBySourceRowOut]:
-    """Application-to-response funnel grouped by source_platform.
+    """Application-to-response funnel grouped by source_platform — "where
+    am I getting traction?". Rows sorted by tracked jobs, descending."""
+    from app.skills.pipeline_stats import reached_sets
 
-    Useful for "where am I getting traction?" — you might find that 80% of
-    your interviews come from referrals while LinkedIn applies are mostly
-    ghosted. Returned rows are sorted by total applications descending so
-    the heaviest channels show first.
-
-    The "reached stage X" rule treats current status as monotonic: a job
-    at status=onsite has reached applied + phone_screen + onsite. The
-    funnel doesn't count jobs that bypassed `applied` (e.g. recruiter
-    inbound that skipped straight to interest)."""
-    # GROUP BY in the engine: one row per (source_platform, status) with a
-    # count — at most a few dozen rows regardless of pipeline size, versus
-    # one row per job. Bucketing then operates on those small counts.
-    grouped = (
-        await db.execute(
-            select(
-                TrackedJob.source_platform,
-                TrackedJob.status,
-                func.count().label("n"),
-            )
-            .where(
-                TrackedJob.user_id == user.id,
-                TrackedJob.deleted_at.is_(None),
-            )
-            .group_by(TrackedJob.source_platform, TrackedJob.status)
-        )
-    ).all()
-
-    # Bucket by source_platform. Empty / None collapses to "(unknown)" so
-    # the user can see how much of their pipeline is unattributed.
-    by_source: dict[str, dict[str, int]] = {}
-    for source_platform_v, status_v, n in grouped:
-        key = (source_platform_v or "").strip() or "(unknown)"
-        bucket = by_source.setdefault(key, {})
-        bucket[status_v] = bucket.get(status_v, 0) + int(n)
+    jobs, history = await _load_pipeline_rows(db, user.id, with_source=True)
+    reached = reached_sets([(j[0], j[1], j[2]) for j in jobs], history)
+    by_source: dict[str, list[set[str]]] = {}
+    for jid, _status, _applied, platform in jobs:
+        key = (platform or "").strip() or "(unknown)"
+        by_source.setdefault(key, []).append(reached.get(jid, set()))
 
     out: list[FunnelBySourceRowOut] = []
-    for source, status_counts in by_source.items():
-        applied_count = sum(
-            c for s, c in status_counts.items() if s in _FUNNEL_STAGES[0][1]
-        )
-        stages: list[FunnelStageOut] = []
+    for source, sets in by_source.items():
+        applied_count = sum(1 for r in sets if r & _FUNNEL_STAGES[0][1])
+        stages = []
         for stage, accepted in _FUNNEL_STAGES:
-            n = sum(c for s, c in status_counts.items() if s in accepted)
-            rate = (
-                round(100 * n / applied_count, 1) if applied_count else None
-            )
-            stages.append(
-                FunnelStageOut(stage=stage, count=n, rate_from_applied=rate)
-            )
-        out.append(
-            FunnelBySourceRowOut(
-                source=source,
-                total=sum(status_counts.values()),
-                stages=stages,
-            )
-        )
+            n = sum(1 for r in sets if r & accepted)
+            stages.append(FunnelStageOut(
+                stage=stage, count=n,
+                rate_from_applied=round(100 * n / applied_count, 1) if applied_count else None,
+            ))
+        out.append(FunnelBySourceRowOut(source=source, total=len(sets), stages=stages))
     out.sort(key=lambda r: -r.total)
+    return out
+
+
+@router.get("/pipeline-history")
+async def pipeline_history(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Lifetime pipeline stats: every stage each job ever reached, what
+    became of the applications, where losses happened, what closed jobs
+    without an application (and whether that was automatic), timings and
+    weekly application volume. See app/skills/pipeline_stats.py."""
+    from app.models.autoapply import ApplyRun
+    from app.skills.pipeline_stats import compute
+
+    jobs, history = await _load_pipeline_rows(db, user.id)
+    runs = {
+        state: int(n)
+        for state, n in (
+            await db.execute(
+                select(ApplyRun.state, func.count()).where(ApplyRun.user_id == user.id).group_by(ApplyRun.state)
+            )
+        ).all()
+    }
+    rounds = (
+        await db.execute(
+            select(func.count(InterviewRound.id))
+            .join(TrackedJob, TrackedJob.id == InterviewRound.tracked_job_id)
+            .where(TrackedJob.user_id == user.id, TrackedJob.deleted_at.is_(None),
+                   InterviewRound.deleted_at.is_(None))
+        )
+    ).scalar_one()
+    out = compute(jobs, history, runs)
+    out["interview_rounds"] = int(rounds or 0)
     return out
 
 

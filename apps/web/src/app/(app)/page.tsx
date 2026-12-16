@@ -86,7 +86,7 @@ export default function DashboardPage() {
       title="Dashboard"
       subtitle={`Welcome back, ${user?.display_name ?? "valued applicant"}. Today promises opportunity, probably.`}
     >
-      <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-4">
+      <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 mb-4">
         <Kpi
           label="To review"
           value={metrics.statusCounts.get("to_review") ?? 0}
@@ -121,15 +121,6 @@ export default function DashboardPage() {
           href="/jobs"
         />
         <Kpi
-          label="Response rate"
-          value={metrics.responseRate !== null ? `${metrics.responseRate}%` : "—"}
-          sub={
-            metrics.responseRate !== null
-              ? `${metrics.postApplyCount} / ${metrics.appliedCount} responded`
-              : "Needs applications to compute"
-          }
-        />
-        <Kpi
           label="Offers won"
           value={metrics.wonCount}
           sub={metrics.wonCount > 0 ? "Congrats." : "Patience is an asset."}
@@ -162,9 +153,16 @@ export default function DashboardPage() {
 
           <section className="jsp-card p-5">
             <h2 className="text-sm uppercase tracking-wider text-corp-muted mb-3">
-              Pipeline funnel
+              Where jobs are now
             </h2>
             <FunnelChart counts={metrics.funnelCounts} />
+          </section>
+
+          <section className="md:col-span-2">
+            <h2 className="text-sm uppercase tracking-wider text-corp-muted mb-3 mt-2">
+              Lifetime record
+            </h2>
+            <LifetimePanel />
           </section>
 
           <section className="jsp-card p-5 md:col-span-2">
@@ -790,6 +788,225 @@ function StratBullets({
           <li key={i}>{it}</li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+// ---------- lifetime pipeline (from the job status history) ------------------
+
+type LifetimeStats = {
+  funnel: Array<{ stage: string; label: string; count: number; pct_of_applied: number | null; pct_of_tracked: number | null }>;
+  totals: Record<string, number>;
+  rates: Record<string, number | null>;
+  applied_outcomes: Record<string, number>;
+  lost_by_stage: Array<{ stage: string; label: string; count: number }>;
+  never_interested: Record<string, number>;
+  interested_not_applied: Record<string, number>;
+  closures: Record<string, number>;
+  timing_days: Record<string, number | null>;
+  weekly_applied: Array<{ week_start: string; count: number }>;
+  auto_apply: Record<string, number>;
+  reconstructed_rows: number;
+  interview_rounds: number;
+};
+
+const OUTCOME_LABEL: Record<string, string> = {
+  active: "Still in play",
+  offer: "Offer on the table",
+  won: "Won",
+  lost: "Lost (rejected)",
+  ghosted: "Ghosted",
+  withdrawn: "Withdrawn",
+  archived: "Archived",
+  not_interested: "Not interested",
+  other: "Other",
+};
+const NEVER_LABEL: Record<string, string> = {
+  waiting_review: "Still waiting for review",
+  reviewed: "Reviewed / watching",
+  still_open: "Still interested / in progress",
+  awaiting_human: "Awaiting human",
+  not_interested_you: "Not interested — you",
+  not_interested_auto_apply: "Not interested — auto-apply",
+  archived_auto: "Archived automatically",
+  archived_you: "Archived by you",
+  other: "Other",
+};
+const CLOSURE_LABEL: Record<string, string> = {
+  archived_auto: "Archived automatically",
+  archived_you: "Archived by you",
+  ghosted_auto: "Ghosted (auto, 90 days silent)",
+  ghosted_you: "Ghosted (marked by you)",
+  not_interested_auto_apply: "Not interested — auto-apply",
+  not_interested_you: "Not interested — you",
+  lost: "Lost",
+  withdrawn: "Withdrawn",
+};
+
+function Bars({
+  rows,
+  total,
+  emptyText = "Nothing here yet.",
+}: {
+  rows: Array<{ key: string; label: string; count: number }>;
+  total?: number;
+  emptyText?: string;
+}) {
+  const shown = rows.filter((r) => r.count > 0);
+  if (!shown.length) return <p className="text-sm text-corp-muted">{emptyText}</p>;
+  const max = Math.max(...shown.map((r) => r.count), 1);
+  return (
+    <div className="space-y-1">
+      {shown.map((r) => (
+        <div key={r.key} className="flex items-center gap-2 text-xs">
+          <div className="w-44 shrink-0 truncate text-corp-muted" title={r.label}>
+            {r.label}
+          </div>
+          <div className="flex-1 bg-corp-surface2 rounded h-5 overflow-hidden border border-corp-border relative">
+            <div className="h-full bg-corp-accent/40" style={{ width: `${Math.max(3, Math.round((r.count / max) * 100))}%` }} />
+            <span className="absolute inset-0 flex items-center px-2 tabular-nums">
+              {r.count}
+              {total ? <span className="text-corp-muted ml-1">({Math.round((r.count / total) * 100)}%)</span> : null}
+            </span>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function fromRecord(rec: Record<string, number>, labels: Record<string, string>) {
+  return Object.entries(rec).map(([key, count]) => ({ key, label: labels[key] ?? key, count }));
+}
+
+function LifetimePanel() {
+  const [s, setS] = useState<LifetimeStats | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    api
+      .cached<LifetimeStats>("/api/v1/metrics/pipeline-history", 60_000)
+      .then(setS)
+      .catch((e) => setErr(e instanceof ApiError ? e.info.message : "Couldn't load the lifetime stats."));
+  }, []);
+  if (err) return <p className="text-sm text-corp-danger">{err}</p>;
+  if (!s) return <p className="text-sm text-corp-muted">Consulting the permanent record…</p>;
+  const t = s.totals;
+  const applied = t.applied ?? 0;
+  const lostTotal = (s.applied_outcomes.lost ?? 0) + (s.applied_outcomes.ghosted ?? 0);
+  const neverApplied = (t.tracked ?? 0) - applied;
+  const pct = (v: number | null | undefined) => (v == null ? "—" : `${v}%`);
+  const days = (v: number | null | undefined) => (v == null ? "—" : `${v} d`);
+  const maxWeek = Math.max(...s.weekly_applied.map((w) => w.count), 1);
+  const aa = s.auto_apply;
+  const aaTotal = Object.values(aa).reduce((a, b) => a + b, 0);
+
+  return (
+    <div className="space-y-4">
+      <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+        <Kpi label="Applied — all time" value={applied} sub={`of ${t.tracked ?? 0} jobs tracked`} />
+        <Kpi label="Got a response" value={t.responded ?? 0} sub={`${pct(s.rates.response)} of applications`} />
+        <Kpi label="Interviewed" value={t.interviewing ?? 0} sub={`${pct(s.rates.interview)} · ${s.interview_rounds} rounds`} />
+        <Kpi
+          label="Offers"
+          value={t.offer ?? 0}
+          sub={`${pct(s.rates.interview_to_offer)} of interviews`}
+          tone={(t.offer ?? 0) > 0 ? "good" : undefined}
+        />
+        <Kpi label="Lost or ghosted" value={lostTotal} sub={`${s.applied_outcomes.ghosted ?? 0} ghosted`} />
+        <Kpi label="Never applied" value={neverApplied} sub={`${t.tracked ? Math.round((neverApplied / t.tracked) * 100) : 0}% of tracked`} />
+      </section>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <section className="jsp-card p-5">
+          <h2 className="text-sm uppercase tracking-wider text-corp-muted mb-1">Furthest stage reached — all time</h2>
+          <p className="text-[11px] text-corp-muted mb-3">
+            Every stage a job ever reached counts, even if it was later lost or archived. % of applications.
+          </p>
+          <Bars
+            rows={s.funnel.map((f) => ({
+              key: f.stage,
+              label: f.pct_of_applied != null && f.stage !== "applied" ? `${f.label} (${f.pct_of_applied}%)` : f.label,
+              count: f.count,
+            }))}
+          />
+        </section>
+
+        <section className="jsp-card p-5">
+          <h2 className="text-sm uppercase tracking-wider text-corp-muted mb-1">What became of your applications</h2>
+          <p className="text-[11px] text-corp-muted mb-3">Where the {applied} applications are now.</p>
+          <Bars rows={fromRecord(s.applied_outcomes, OUTCOME_LABEL)} total={applied} />
+          <h3 className="text-xs uppercase tracking-wider text-corp-muted mt-4 mb-2">
+            Lost or ghosted — furthest stage reached first
+          </h3>
+          <Bars
+            rows={s.lost_by_stage.map((x) => ({ key: x.stage, label: `after ${x.label.toLowerCase()}`, count: x.count }))}
+            total={lostTotal}
+            emptyText="No losses recorded. Statistically suspicious, but congratulations."
+          />
+        </section>
+
+        <section className="jsp-card p-5">
+          <h2 className="text-sm uppercase tracking-wider text-corp-muted mb-1">Jobs that never got an application</h2>
+          <h3 className="text-xs uppercase tracking-wider text-corp-muted mt-3 mb-2">
+            Never reached “interested” ({Object.values(s.never_interested).reduce((a, b) => a + b, 0)})
+          </h3>
+          <Bars rows={fromRecord(s.never_interested, NEVER_LABEL)} />
+          <h3 className="text-xs uppercase tracking-wider text-corp-muted mt-4 mb-2">
+            Interested, but no application ({Object.values(s.interested_not_applied).reduce((a, b) => a + b, 0)})
+            {s.rates.interested_to_applied != null ? ` · ${s.rates.interested_to_applied}% of interested jobs were applied to` : ""}
+          </h3>
+          <Bars rows={fromRecord(s.interested_not_applied, NEVER_LABEL)} />
+        </section>
+
+        <section className="jsp-card p-5">
+          <h2 className="text-sm uppercase tracking-wider text-corp-muted mb-3">How jobs were closed</h2>
+          <Bars rows={fromRecord(s.closures, CLOSURE_LABEL)} />
+          <div className="grid grid-cols-3 gap-2 mt-4 text-center">
+            <div className="jsp-card p-2">
+              <div className="text-[10px] uppercase text-corp-muted">To first response</div>
+              <div className="text-lg tabular-nums">{days(s.timing_days.to_first_response)}</div>
+            </div>
+            <div className="jsp-card p-2">
+              <div className="text-[10px] uppercase text-corp-muted">To interview</div>
+              <div className="text-lg tabular-nums">{days(s.timing_days.to_interview)}</div>
+            </div>
+            <div className="jsp-card p-2">
+              <div className="text-[10px] uppercase text-corp-muted">To rejection</div>
+              <div className="text-lg tabular-nums">{days(s.timing_days.to_rejection)}</div>
+            </div>
+          </div>
+          <p className="text-[10px] text-corp-muted mt-1">Medians, counted from the application date.</p>
+        </section>
+
+        <section className="jsp-card p-5 md:col-span-2">
+          <h2 className="text-sm uppercase tracking-wider text-corp-muted mb-3">Applications per week — last 12 weeks</h2>
+          <div className="flex items-end gap-1 h-28">
+            {s.weekly_applied.map((w) => (
+              <div key={w.week_start} className="flex-1 flex flex-col items-center justify-end h-full" title={`Week of ${w.week_start}: ${w.count}`}>
+                <span className="text-[10px] tabular-nums text-corp-muted">{w.count || ""}</span>
+                <div className="w-full bg-corp-accent/60 rounded-t" style={{ height: `${Math.max(2, (w.count / maxWeek) * 85)}%` }} />
+              </div>
+            ))}
+          </div>
+          <div className="flex justify-between text-[10px] text-corp-muted mt-1">
+            <span>{s.weekly_applied[0]?.week_start}</span>
+            <span>this week</span>
+          </div>
+          {aaTotal ? (
+            <p className="text-xs text-corp-muted mt-3">
+              Auto-apply: {aa.submitted ?? 0} submitted · {aa.needs_human ?? 0} handed to you · {aa.not_interested ?? 0}{" "}
+              marked not interested · {aa.failed ?? 0} failed · {(aa.queued ?? 0) + (aa.running ?? 0) + (aa.awaiting_user ?? 0)} in
+              the apply queue
+            </p>
+          ) : null}
+          {s.reconstructed_rows ? (
+            <p className="text-[10px] text-corp-muted mt-2">
+              History before this update was reconstructed from the activity log ({s.reconstructed_rows} entries); it&apos;s
+              recorded exactly from now on.
+            </p>
+          ) : null}
+        </section>
+      </div>
     </div>
   );
 }

@@ -22,13 +22,13 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, exists, func, or_, select, update
 from sqlalchemy.orm import aliased, defer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db, long_running
 from app.core.deps import get_current_user
-from app.models.jobs import JobFetchQueue, TrackedJob
+from app.models.jobs import JobFetchQueue, JobStatusChange, Organization, TrackedJob
 from app.models.sources import JobLead, JobSource
 from app.models.user import User
 from app.scoring import apply_fit_score_to_job, compute_fit_score
@@ -247,6 +247,9 @@ class LeadOut(BaseModel):
     # With dedupe on: how many other matching leads share this one's title
     # and company (hidden behind it).
     duplicates: int = 0
+    # Same title + company as a tracked job you applied to at some point
+    # (whatever its status is now).
+    applied_before: bool = False
 
 
 class LeadFilterIn(BaseModel):
@@ -262,6 +265,8 @@ class LeadFilterIn(BaseModel):
     # Collapse duplicates — same title + company, case-insensitive — to the
     # newest lead of each group.
     dedupe: bool = False
+    # Leave out leads matching a job you've applied to before.
+    hide_applied: bool = False
 
 
 class LeadActionIn(BaseModel):
@@ -839,6 +844,8 @@ def _lead_where(user_id: int, f: LeadFilterIn, M: Any = JobLead) -> list:
         )
     if f.use_filters:
         conds.extend(_keyword_filter_conds(user_id, M))
+    if f.hide_applied:
+        conds.append(~_applied_before(user_id, M))
     if f.dedupe and M is JobLead:
         conds.append(JobLead.id.in_(select(_dupe_groups(user_id, f).c.keep_id)))
     return conds
@@ -850,6 +857,41 @@ def _dupe_key(M: Any = JobLead) -> tuple:
     return (
         func.lower(func.trim(M.title)),
         func.lower(func.trim(func.coalesce(M.organization_name, ""))),
+    )
+
+
+_EVER_APPLIED = ("applied", "responded", "screening", "interviewing", "assessment", "offer", "won")
+
+
+def _applied_before(user_id: int, M: Any = JobLead):
+    """EXISTS: a tracked job with this lead's exact title and company
+    (trimmed, case-insensitive) that was applied to at some point — it has
+    an application date, is at an application stage now, or its status
+    history shows one (so lost / ghosted / archived applications count).
+    Leads with no company never match (a title alone is too loose)."""
+    t, o = _dupe_key(M)
+    ever = or_(
+        TrackedJob.date_applied.isnot(None),
+        TrackedJob.status.in_(_EVER_APPLIED),
+        TrackedJob.id.in_(
+            select(JobStatusChange.tracked_job_id).where(
+                JobStatusChange.user_id == user_id,
+                JobStatusChange.to_status.in_(_EVER_APPLIED),
+                JobStatusChange.undone.is_(False),
+            )
+        ),
+    )
+    return exists(
+        select(TrackedJob.id)
+        .join(Organization, Organization.id == TrackedJob.organization_id)
+        .where(
+            TrackedJob.user_id == user_id,
+            TrackedJob.deleted_at.is_(None),
+            ever,
+            func.lower(func.trim(TrackedJob.title)) == t,
+            func.lower(func.trim(Organization.name)) == o,
+            o != "",
+        )
     )
 
 
@@ -942,6 +984,7 @@ async def list_leads_page(
     remote_only: bool = Query(default=False),
     use_filters: bool = Query(default=False),
     dedupe: bool = Query(default=False),
+    hide_applied: bool = Query(default=False),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
@@ -950,7 +993,7 @@ async def list_leads_page(
     """Paged inbox with a total. Selects list columns only — never the
     description body or the raw upstream payload, which are what made a
     page of Bright Data leads several MB."""
-    base = LeadFilterIn(state=state, source_id=source_id, q=q, remote_only=remote_only)
+    base = LeadFilterIn(state=state, source_id=source_id, q=q, remote_only=remote_only, hide_applied=hide_applied)
     conds = _lead_where(user.id, base.model_copy(update={"use_filters": use_filters}))
 
     filter_counts: dict[str, int] = {}
@@ -987,6 +1030,7 @@ async def list_leads_page(
         (func.coalesce(func.length(JobLead.description_md), 0) > 0).label("has_description"),
         JobSource.kind.label("source_kind"),
         JobSource.label.label("source_label"),
+        _applied_before(user.id).label("applied_before"),
     ]
     if dedupe:
         # One row per title + company: the newest lead, carrying how many
