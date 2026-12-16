@@ -312,6 +312,48 @@ async def pipeline_history(
     return out
 
 
+@router.get("/pipeline-flow")
+async def pipeline_flow(
+    days: Optional[int] = None,
+    source: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Sankey data: every job's path through the pipeline over its whole
+    status history (reconstructed rows included), grouped by identical
+    (entry, path, outcome). Filters: jobs added in the last `days` days,
+    and one source platform ("(unknown)" for none)."""
+    from app.models.jobs import JobStatusChange
+    from app.skills.pipeline_stats import flow
+
+    where = [TrackedJob.user_id == user.id, TrackedJob.deleted_at.is_(None)]
+    if days and days > 0:
+        where.append(TrackedJob.created_at >= datetime.now(timezone.utc) - timedelta(days=days))
+    platform = func.coalesce(func.nullif(func.trim(TrackedJob.source_platform), ""), "(unknown)")
+    # Source options are counted before the source filter so the menu
+    # doesn't shrink to the one you picked.
+    sources = [
+        {"source": src, "count": int(n)}
+        for src, n in (
+            await db.execute(select(platform, func.count()).where(*where).group_by(platform)
+                             .order_by(func.count().desc()))
+        ).all()
+    ]
+    if source:
+        where.append(platform == source)
+    jobs = (await db.execute(select(TrackedJob.id, TrackedJob.status, TrackedJob.date_applied).where(*where))).all()
+    ids = select(TrackedJob.id).where(*where)
+    history = (
+        await db.execute(
+            select(JobStatusChange.tracked_job_id, JobStatusChange.to_status,
+                   JobStatusChange.changed_at, JobStatusChange.source)
+            .where(JobStatusChange.user_id == user.id, JobStatusChange.undone.is_(False),
+                   JobStatusChange.tracked_job_id.in_(ids))
+        )
+    ).all()
+    return {"total": len(jobs), "groups": flow(jobs, history), "sources": sources}
+
+
 @router.get("/snapshots", response_model=list[SnapshotOut])
 async def list_snapshots(
     db: AsyncSession = Depends(get_db),

@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PageShell } from "@/components/PageShell";
 import { StatusBadge } from "@/components/StatusBadge";
+import { PipelineSankey } from "./_PipelineSankey";
 import { api, ApiError } from "@/lib/api";
 import {
   JOB_STATUSES,
@@ -163,6 +164,13 @@ export default function DashboardPage() {
               Lifetime record
             </h2>
             <LifetimePanel />
+          </section>
+
+          <section className="jsp-card p-5 md:col-span-2">
+            <h2 className="text-sm uppercase tracking-wider text-corp-muted mb-3">
+              How jobs moved through the pipeline
+            </h2>
+            <PipelineSankey />
           </section>
 
           <section className="jsp-card p-5 md:col-span-2">

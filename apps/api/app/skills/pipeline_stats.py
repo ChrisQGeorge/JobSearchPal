@@ -199,3 +199,94 @@ def reached_sets(jobs: Iterable[tuple], history: Iterable[tuple]) -> dict[int, s
         if date_applied:
             s.add("applied")
     return out
+
+
+# ---------- Sankey flow -----------------------------------------------------
+
+# Pipeline steps a job can pass through, in order. Rank 1 holds the three
+# ways into the active pipeline: you got interested, a recruiter reached
+# out, or the job was added already mid-pipeline (e.g. imported as applied).
+FLOW_RANK = {
+    "found": 0,
+    "interested": 1, "recruiter": 1, "later": 1,
+    "applied": 2, "responded": 3, "screening": 4, "assessment": 5, "interviewing": 6, "offer": 7,
+}
+_FLOW_STEP = {
+    "interested": "interested", "in_progress": "interested", "awaiting_human": "interested",
+    "contacted_by_recruiter": "recruiter",
+    "applied": "applied", "responded": "responded", "screening": "screening",
+    "assessment": "assessment", "interviewing": "interviewing", "offer": "offer",
+}
+# A job whose first known status is one of these was added part-way through.
+_STARTS_LATE = APPLIED_PLUS | {"lost", "ghosted", "withdrawn"}
+_ENDED = {"won", "lost", "ghosted", "withdrawn", "not_interested"}
+
+
+def job_flow(status: str, date_applied: Any, rows: list[tuple[str, Any, str]]) -> tuple[str, list[str], str]:
+    """(entry, path, outcome) for one job. rows: its (to_status, changed_at,
+    source) history, oldest first. entry is found | recruiter | later; path
+    is the ordered pipeline steps it reached (see FLOW_RANK); outcome is
+    where it ended up: won | lost | ghosted | withdrawn | not_interested |
+    archived | archived_auto | open."""
+    statuses = [r[0] for r in rows]
+    if not statuses or statuses[-1] != status:
+        statuses.append(status)
+    first = statuses[0]
+    if first == "contacted_by_recruiter":
+        entry = "recruiter"
+    elif first in _STARTS_LATE:
+        entry = "later"
+    else:
+        entry = "found"
+
+    steps: dict[str, int] = {}
+    for i, s in enumerate(statuses):
+        step = _FLOW_STEP.get(s)
+        if step and step not in steps:
+            steps[step] = i
+    # Same rule as compute(): an application date or any post-apply stage
+    # means it was applied to.
+    if date_applied or any(s in APPLIED_PLUS for s in statuses):
+        steps.setdefault("applied", len(statuses))
+    # One way into the pipeline (rank 1): how the job arrived if it came from
+    # a recruiter, none if it arrived later, else whichever happened first.
+    rank1 = sorted((s for s in ("interested", "recruiter") if s in steps), key=steps.get)
+    for s in rank1:
+        steps.pop(s)
+    if entry == "recruiter":
+        steps["recruiter"] = 0
+    elif entry == "found" and rank1:
+        steps[rank1[0]] = 0
+    path = sorted(steps, key=lambda s: FLOW_RANK[s])
+    if entry == "found":
+        path.insert(0, "found")
+    elif entry == "later":
+        path.insert(0, "later")
+
+    if status in _ENDED:
+        outcome = status
+    elif status == "archived":
+        src = next((r[2] for r in reversed(rows) if r[0] == "archived"), "app")
+        outcome = "archived_auto" if src in AUTO_SOURCES else "archived"
+    else:
+        outcome = "open"
+    return entry, path, outcome
+
+
+def flow(jobs: Iterable[tuple], history: Iterable[tuple]) -> list[dict]:
+    """Jobs grouped by identical (entry, path, outcome) for the Sankey.
+    jobs: (id, status, date_applied); history as in compute()."""
+    by_job: dict[int, list[tuple[str, Any, str]]] = {}
+    for jid, to, at, src in history:
+        by_job.setdefault(jid, []).append((to, _aware(at), src or "app"))
+    groups: dict[tuple, int] = {}
+    for jid, status, date_applied in jobs:
+        rows = by_job.get(jid, [])
+        rows.sort(key=lambda r: r[1] or datetime.min.replace(tzinfo=timezone.utc))
+        entry, path, outcome = job_flow(status, date_applied, rows)
+        key = (entry, tuple(path), outcome)
+        groups[key] = groups.get(key, 0) + 1
+    return [
+        {"entry": e, "path": list(p), "outcome": o, "n": n}
+        for (e, p, o), n in sorted(groups.items(), key=lambda kv: -kv[1])
+    ]
