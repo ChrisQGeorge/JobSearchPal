@@ -3618,6 +3618,7 @@ function JdAnalysisBody({ analysis }: { analysis: JdAnalysis }) {
     if (analysis.engine === "jev") {
       return (
         <div className="space-y-2">
+          <JevVerdictReasons analysis={analysis} />
           {analysis.scores ? (
             <div className="grid grid-cols-2 md:grid-cols-3 gap-x-4 gap-y-1 text-sm">
               {Object.entries(JEV_DIMENSION_LABELS).map(([key, label]) => {
@@ -3655,7 +3656,7 @@ function JdAnalysisBody({ analysis }: { analysis: JdAnalysis }) {
               ? ` Mean confidence ${Math.round(analysis.confidence * 100)}%.`
               : ""}
             {typeof analysis.apply_probability === "number"
-              ? ` Worth-applying probability ${Math.round(analysis.apply_probability * 100)}%.`
+              ? ` Plausible-hire probability ${Math.round(analysis.apply_probability * 100)}%.`
               : ""}
           </p>
         </div>
@@ -3676,6 +3677,69 @@ function JdAnalysisBody({ analysis }: { analysis: JdAnalysis }) {
   );
 }
 
+
+/** Why Jev's verdict is what it is: the NO-GO / MAYBE reasons and every
+ *  hard blocker it checked (Settings → Jev scoring → Hard blockers). */
+function JevVerdictReasons({ analysis }: { analysis: JdAnalysis }) {
+  const nogo = analysis.nogo_reasons ?? [];
+  const maybe = analysis.maybe_reasons ?? [];
+  const checked = (analysis.blockers ?? []).filter((b) => b.state !== "off");
+  if (!nogo.length && !maybe.length && !checked.length) return null;
+  return (
+    <div className="space-y-1.5">
+      {nogo.length ? (
+        <div className="rounded border border-corp-danger/40 bg-corp-danger/10 px-2 py-1.5 text-xs">
+          <div className="text-[10px] uppercase tracking-wider text-corp-danger mb-0.5">
+            {analysis.veto ? "Vetoed · NO-GO because" : "NO-GO because"}
+          </div>
+          <ul className="list-disc pl-4 space-y-0.5">
+            {nogo.map((r) => (
+              <li key={r}>{r}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {maybe.length ? (
+        <div className="rounded border border-corp-accent2/40 bg-corp-accent2/10 px-2 py-1.5 text-xs">
+          <div className="text-[10px] uppercase tracking-wider text-corp-accent2 mb-0.5">MAYBE: worth a look</div>
+          <ul className="list-disc pl-4 space-y-0.5">
+            {maybe.map((r) => (
+              <li key={r}>{r}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {checked.length ? (
+        <details className="text-xs">
+          <summary className="cursor-pointer text-corp-muted">
+            Hard blockers checked ({checked.length})
+          </summary>
+          <ul className="mt-1 space-y-0.5">
+            {checked.map((b) => (
+              <li key={b.id} className="flex gap-2">
+                <span
+                  className={
+                    b.state === "veto"
+                      ? "text-corp-danger"
+                      : b.state === "possible"
+                        ? "text-corp-accent2"
+                        : "text-emerald-300"
+                  }
+                >
+                  {b.state === "veto" ? "✗" : b.state === "possible" ? "?" : "✓"}
+                </span>
+                <span>{b.label}</span>
+                <span className="text-corp-muted ml-auto tabular-nums">
+                  {b.source === "data" ? "posting data" : `${Math.round((b.p ?? 0) * 100)}%`}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+    </div>
+  );
+}
 
 function BulletList({
   label,

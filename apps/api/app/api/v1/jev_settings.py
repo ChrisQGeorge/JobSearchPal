@@ -57,6 +57,50 @@ class JevSettingsIn(BaseModel):
     apply: Optional[ApplyQuestionIn] = None
     # Email-triage yes/no questions {intent: text}; omitted keeps saved.
     email_questions: Optional[dict[str, str]] = None
+    # Minimum subscore per dimension (0 = off); omitted keeps saved.
+    floors: Optional[dict[str, int]] = None
+    # Hard-blocker settings (see app/skills/jev_blockers.clean_config);
+    # omitted keeps saved.
+    blockers: Optional[dict] = None
+
+
+async def reverdict_all(db: AsyncSession, user: User) -> dict:
+    """Re-apply the current verdict settings to every Jev-scored job from
+    its stored answers — no Jev calls. Returns counts."""
+    from sqlalchemy import select
+
+    from app.api.v1.jobs import apply_jev_verdict
+    from app.models.jobs import TrackedJob
+    from app.models.preferences import JobCriterion
+
+    crit = {
+        cid: cat
+        for cid, cat in (
+            await db.execute(
+                select(JobCriterion.id, JobCriterion.category).where(
+                    JobCriterion.user_id == user.id, JobCriterion.deleted_at.is_(None),
+                    JobCriterion.tier == "unacceptable",
+                )
+            )
+        ).all()
+    }
+    jobs = (
+        await db.execute(
+            select(TrackedJob).where(
+                TrackedJob.user_id == user.id, TrackedJob.deleted_at.is_(None),
+                TrackedJob.jd_analysis["engine"].as_string() == "jev",
+            )
+        )
+    ).scalars().all()
+    changed = moved = 0
+    for job in jobs:
+        before = (job.jd_analysis or {}).get("recommendation")
+        if apply_jev_verdict(job, crit):
+            moved += 1
+        if (job.jd_analysis or {}).get("recommendation") != before:
+            changed += 1
+    await db.commit()
+    return {"jobs": len(jobs), "changed": changed, "moved_not_interested": moved}
 
 
 async def _decorate(cfg: dict, db: AsyncSession, user: User) -> dict:
@@ -70,6 +114,31 @@ async def _decorate(cfg: dict, db: AsyncSession, user: User) -> dict:
     # What Jev's apply question is told to treat as a hard blocker
     # (managed on Settings → Criteria List, category "Industry").
     cfg["unacceptable_industries"] = await unacceptable_industries(db, user.id)
+    # Everything the hard-blocker panel shows: the preference value behind
+    # each blocker (None = not set, so it can't fire) and every
+    # unacceptable criterion with its current hard/soft state.
+    from sqlalchemy import select
+
+    from app.models.preferences import JobCriterion, JobPreferences, WorkAuthorization
+    from app.skills.jev_blockers import blocker_values, clean_config, criterion_hard
+
+    prefs = (await db.execute(select(JobPreferences).where(
+        JobPreferences.user_id == user.id, JobPreferences.deleted_at.is_(None)))).scalars().first()
+    wa = (await db.execute(select(WorkAuthorization).where(
+        WorkAuthorization.user_id == user.id, WorkAuthorization.deleted_at.is_(None)))).scalars().first()
+    crits = (await db.execute(select(JobCriterion).where(
+        JobCriterion.user_id == user.id, JobCriterion.deleted_at.is_(None),
+        JobCriterion.tier == "unacceptable").order_by(JobCriterion.category, JobCriterion.value))).scalars().all()
+    bcfg = clean_config(cfg["blockers"])
+    cfg["blockers"]["values"] = blocker_values(prefs, wa)
+    cfg["blockers"]["dealbreaker_lines"] = [
+        l.strip(" -*\t") for l in ((prefs.dealbreakers_notes or "") if prefs else "").splitlines() if l.strip(" -*\t")
+    ]
+    cfg["blockers"]["criteria"] = [
+        {"id": c.id, "category": c.category, "value": c.value, "notes": c.notes,
+         "hard": criterion_hard(bcfg, c.id, c.category)}
+        for c in crits
+    ]
     from app.skills.jev import email_questions_view
 
     cfg["email_questions"] = email_questions_view()
@@ -103,9 +172,13 @@ async def put_settings(
         overrides,
         payload.weights,
         payload.apply.model_dump() if payload.apply is not None else None,
+        payload.floors,
+        payload.blockers,
     )
     if payload.email_questions is not None:
         from app.skills.jev import save_email_questions
 
         save_email_questions(payload.email_questions)
-    return await _decorate(cfg, db, user)
+    out = await _decorate(cfg, db, user)
+    out["reverdict"] = await reverdict_all(db, user)
+    return out

@@ -114,9 +114,9 @@ function JevVerdict({ job }: { job: TrackedJobSummary }) {
   return (
     <span
       className={`text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded-full border whitespace-nowrap ${JEV_STYLE[rec] ?? ""}`}
-      title={`Jev's overall apply verdict${p != null ? ` — ${Math.round(p * 100)}% worth applying` : ""}. Thresholds: Settings → Jev scoring.`}
+      title={`Jev's overall apply verdict${job.jev_veto ? " — VETOED by a hard blocker (see the job for which)" : ""}${p != null ? ` — ${Math.round(p * 100)}% plausible hire` : ""}. Settings → Jev scoring.`}
     >
-      {rec}
+      {job.jev_veto ? "veto" : rec}
       {p != null ? ` ${Math.round(p * 100)}%` : ""}
     </span>
   );
@@ -462,7 +462,9 @@ export default function JobTrackerPage() {
       arr = arr.filter((j) =>
         colFilters.jev === "none"
           ? !j.jev_recommendation
-          : j.jev_recommendation === colFilters.jev,
+          : colFilters.jev === "veto"
+            ? !!j.jev_veto
+            : j.jev_recommendation === colFilters.jev,
       );
     }
     if (colFilters.sameCo) {
@@ -1223,6 +1225,7 @@ export default function JobTrackerPage() {
               <option value="go">Jev: GO</option>
               <option value="maybe">Jev: MAYBE</option>
               <option value="no-go">Jev: NO-GO</option>
+              <option value="veto">Jev: vetoed (hard blocker)</option>
               <option value="none">Jev: not scored</option>
             </select>
             <select
@@ -1558,6 +1561,7 @@ export default function JobTrackerPage() {
                     <option value="go">GO</option>
                     <option value="maybe">MAYBE</option>
                     <option value="no-go">NO-GO</option>
+                    <option value="veto">Vetoed</option>
                     <option value="none">Not Jev-scored</option>
                   </select>
                 </td>

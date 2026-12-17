@@ -159,6 +159,8 @@ class TrackedJobSummary(BaseModel):
     # Jev (an LLM analysis's recommendation isn't Jev's call).
     jev_recommendation: Optional[str] = None
     jev_apply_probability: Optional[float] = None
+    # True when a hard blocker vetoed the job (always NO-GO).
+    jev_veto: bool = False
     # OTHER jobs at the same company with an active (submitted, still
     # open) application: [{id, title, status}]. Same company = same
     # organization row or the same normalized company name.

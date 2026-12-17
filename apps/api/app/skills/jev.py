@@ -168,35 +168,26 @@ _QUESTIONS: dict[str, Any] = {
     },
     # The old wording ("realistic chance of an interview") made Jev answer
     # 0.2-0.4 for nearly every posting — 1 of ~900 jobs ever reached GO.
-    # The candidate's actual criterion is two tests: no hard blocker, and
-    # plausibly hireable on skills + experience. Pay and competition are
+    # Hard blockers (industry, work arrangement, clearance, …) used to be
+    # TEST 1 of this question; they're now their own per-blocker questions
+    # (app/skills/jev_blockers.py), so a veto can say exactly what fired.
+    # This one only judges hireability. Pay and competition are
     # deliberately excluded (they're scored elsewhere / unknowable).
     "apply": {
         "type": "noul",
         "instructions": (
-            "Should this candidate apply? Answer with two tests, in order. "
-            "TEST 1 — hard blockers (any one means the answer is a firm no): "
-            "the employer's industry is in "
-            "candidate_preferences.unacceptable_industries (use "
-            "job_posting.organization_industry; when it's missing, infer the "
-            "industry from the posting itself); the work arrangement is in "
-            "candidate_preferences.remote_policies_unacceptable (judge from "
-            "the posting text, not only the remote_policy field); or the "
-            "role requires a security clearance, citizenship, license or "
-            "degree the candidate doesn't have. "
-            "TEST 2 — only if nothing blocks: could this candidate plausibly "
-            "be hired based on their skills and experience? Ignore "
-            "compensation and how competitive the role might be."
+            "Could this candidate plausibly be hired for this role based on "
+            "their skills and experience? Ignore compensation, location and "
+            "how competitive the role might be — those are judged separately."
         ),
         "criteria": {
             "true": (
-                "No hard blocker applies, and the candidate's skills and "
-                "experience make them a plausible hire for this role."
+                "The candidate's skills and experience make them a plausible "
+                "hire for this role."
             ),
             "false": (
-                "A hard blocker applies (blocked industry, unacceptable work "
-                "arrangement, missing clearance/citizenship/license/degree), "
-                "or the candidate's skills and experience clearly don't fit."
+                "The candidate's skills or experience clearly don't fit what "
+                "this role needs."
             ),
         },
     },
@@ -253,6 +244,7 @@ def get_scoring_config() -> dict:
     data = _load_settings()
     overrides = data.get("overrides") if isinstance(data.get("overrides"), dict) else {}
     weights = data.get("weights") if isinstance(data.get("weights"), dict) else {}
+    floors = data.get("floors") if isinstance(data.get("floors"), dict) else {}
     dims = []
     for key, label in SCORE_DIMENSIONS:
         default = _QUESTIONS[key]
@@ -261,9 +253,15 @@ def get_scoring_config() -> dict:
             w = float(weights.get(key, 1.0))
         except (TypeError, ValueError):
             w = 1.0
+        try:
+            floor = int(floors.get(key, 0))
+        except (TypeError, ValueError):
+            floor = 0
         dims.append({
             "key": key,
             "label": label,
+            # Minimum subscore: below it the job is NO-GO (0 = off).
+            "floor": max(0, min(100, floor)),
             "instructions": (ov or default)["instructions"],
             "criteria": list((ov or default)["criteria"]),
             "weight": max(0.0, min(MAX_WEIGHT, w)),
@@ -271,7 +269,13 @@ def get_scoring_config() -> dict:
             "default_instructions": default["instructions"],
             "default_criteria": list(default["criteria"]),
         })
-    return {"dimensions": dims, "apply": _apply_config(data)}
+    from app.skills.jev_blockers import BLOCKERS, clean_config
+
+    return {
+        "dimensions": dims,
+        "apply": _apply_config(data),
+        "blockers": {**clean_config(data.get("blockers")), "definitions": BLOCKERS},
+    }
 
 
 def _apply_default() -> dict:
@@ -318,9 +322,11 @@ def save_scoring_config(
     overrides: dict[str, Any],
     weights: dict[str, Any],
     apply: Optional[dict] = None,
+    floors: Optional[dict] = None,
+    blockers: Optional[dict] = None,
 ) -> dict:
-    """Persist prompt overrides + weights (+ the apply question when
-    `apply` is given; None keeps whatever is saved). An override
+    """Persist prompt overrides + weights (+ the apply question, dimension
+    floors and hard-blocker settings when given; None keeps what's saved). An override
     missing/invalid for a key resets that dimension to the default.
     Returns the new effective config."""
     keys = {k for k, _ in SCORE_DIMENSIONS}
@@ -350,6 +356,23 @@ def save_scoring_config(
         if wf != 1.0:
             clean_w[key] = wf
     new_data: dict[str, Any] = {"overrides": clean_ov, "weights": clean_w}
+    saved = _load_settings()
+    if floors is None:
+        floors = saved.get("floors") if isinstance(saved.get("floors"), dict) else {}
+    clean_f: dict[str, int] = {}
+    for key, f in (floors or {}).items():
+        try:
+            fi = max(0, min(100, int(f)))
+        except (TypeError, ValueError):
+            continue
+        if key in keys and fi:
+            clean_f[key] = fi
+    if clean_f:
+        new_data["floors"] = clean_f
+    from app.skills.jev_blockers import clean_config
+
+    bl = clean_config(blockers if blockers is not None else saved.get("blockers"))
+    new_data["blockers"] = bl
     apply_ov = _valid_apply(apply) if apply is not None else _valid_apply(_load_settings().get("apply"))
     if apply_ov is not None:
         new_data["apply"] = apply_ov
@@ -707,6 +730,7 @@ async def score_job_fit(
     job_state: dict[str, Any],
     timeout_seconds: int = 120,
     activity: Activity = None,
+    blockers: Optional[list[dict]] = None,
 ) -> dict[str, Any]:
     """One evaluation round-trip covering all five dimensions plus the
     worth-applying judgment. Returns a jd_analysis-shaped dict:
@@ -715,6 +739,16 @@ async def score_job_fit(
      recommendation ("go"/"maybe"/"no-go"), confidence (0-1, mean),
      apply_probability (0-1), engine ("jev")}."""
     questions, levels, weights = _build_questions()
+    from app.skills.jev_blockers import clean_config
+
+    bcfg = clean_config(_load_settings().get("blockers"))
+    blockers = list(blockers or [])
+    for i, b in enumerate(blockers):
+        questions[f"blocker_{i}"] = {
+            "type": "noul",
+            "instructions": b["question"],
+            "criteria": {"true": bcfg["answer_true"], "false": bcfg["answer_false"]},
+        }
     started = time.monotonic()
     answers = await _post(api_key, job_state, questions, timeout_seconds, activity)
 
@@ -739,6 +773,11 @@ async def score_job_fit(
             }
             confidences.append(conf)
         apply_p = float(answers["apply"]["noul"])
+        blocker_answers = [
+            {k: v for k, v in b.items() if k != "question"}
+            | {"p": round(float(answers[f"blocker_{i}"]["noul"]), 3), "source": "jev"}
+            for i, b in enumerate(blockers)
+        ]
     except (KeyError, TypeError, ValueError) as exc:
         err = JevError(f"Jev API returned an unexpected shape: {answers!r}"[:500])
         _emit(activity, "error", text=str(err))
@@ -762,22 +801,30 @@ async def score_job_fit(
                 / total_w
             )
         )
-    a = _apply_config(_load_settings())
-    recommendation = (
-        "go" if apply_p >= a["go_threshold"]
-        else "no-go" if apply_p <= a["nogo_threshold"]
-        else "maybe"
-    )
-    _finish(
-        activity, started,
-        f"Fit {fit_score} · {recommendation.upper()} (apply {apply_p:.0%})",
-    )
-    return {
+    out = {
         "engine": "jev",
         "fit_score": fit_score,
         "scores": scores,
         "weights": {k: weights.get(k, 1.0) for k, _ in SCORE_DIMENSIONS},
-        "recommendation": recommendation,
         "confidence": round(sum(confidences) / len(confidences), 3),
         "apply_probability": round(apply_p, 3),
+        "blockers": blocker_answers,
     }
+    out.update(verdict(out))
+    recommendation = out["recommendation"]
+    _finish(
+        activity, started,
+        f"Fit {fit_score} · {recommendation.upper()} (apply {apply_p:.0%})",
+    )
+    return out
+
+
+def verdict(analysis: dict, criteria_by_id: Optional[dict] = None) -> dict:
+    """GO / MAYBE / NO-GO + veto + reasons for a Jev analysis under the
+    CURRENT settings (no API call). See app/skills/jev_blockers.py."""
+    from app.skills.jev_blockers import clean_config, reverdict
+
+    data = _load_settings()
+    cfg = get_scoring_config()
+    return reverdict(analysis, clean_config(data.get("blockers")), cfg["dimensions"],
+                     cfg["apply"], criteria_by_id)

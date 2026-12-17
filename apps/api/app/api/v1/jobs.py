@@ -346,6 +346,7 @@ async def _compute_job_summaries(
         _jda["engine"].as_string().label("jda_engine"),
         _jda["recommendation"].as_string().label("jda_rec"),
         _jda["apply_probability"].as_string().label("jda_ap"),
+        _jda["veto"].as_string().label("jda_veto"),
         _rf_len.label("jda_rf"),
     )
     if status:
@@ -535,9 +536,11 @@ async def _compute_job_summaries(
         red_flag_count = int(x.jda_rf or 0)
         jev_rec: Optional[str] = None
         jev_p: Optional[float] = None
+        jev_veto = False
         if x.jda_engine == "jev" and x.jda_rec in ("go", "maybe", "no-go"):
             jev_rec = x.jda_rec
             jev_p = _json_num(x.jda_ap)
+            jev_veto = str(x.jda_veto).lower() in ("true", "1")
 
         # Skill-match heatmap. Prefer the value denormalized onto
         # fit_summary at score time; only compute live for legacy jobs
@@ -599,6 +602,7 @@ async def _compute_job_summaries(
                 has_cover_letter=has_cover_letter_by_job.get(j.id, False),
                 jev_recommendation=jev_rec,
                 jev_apply_probability=jev_p,
+                jev_veto=jev_veto,
                 same_company_active=_same_company_active(j),
             )
         )
@@ -2393,6 +2397,11 @@ class JdAnalysis(BaseModel):
     # Per-dimension subscores: {dimension_key: {score: 0-100, confidence}}.
     # fit_score is their average. Keys come from jev.SCORE_DIMENSIONS.
     scores: Optional[dict] = None
+    # Hard-blocker answers + the verdict's reasons (app/skills/jev_blockers.py).
+    veto: Optional[bool] = None
+    blockers: Optional[list] = None
+    nogo_reasons: Optional[list[str]] = None
+    maybe_reasons: Optional[list[str]] = None
     # --- legacy (pre-slim) fields, retained for back-compat reads ---
     strengths: Optional[list[str]] = None
     gaps: Optional[list[str]] = None
@@ -2585,6 +2594,29 @@ async def run_jev_score(
     # List, category Industry, tier unacceptable).
     candidate_preferences["unacceptable_industries"] = await unacceptable_industries(db, user.id)
 
+    # Hard blockers switched on in Settings → Jev scoring, each asked as
+    # its own yes/no question in the same call.
+    from app.models.preferences import JobCriterion, WorkAuthorization
+    from app.skills.jev import _load_settings
+    from app.skills.jev_blockers import active_blockers, clean_config
+
+    wa = (
+        await db.execute(
+            select(WorkAuthorization).where(
+                WorkAuthorization.user_id == user.id, WorkAuthorization.deleted_at.is_(None)
+            )
+        )
+    ).scalars().first()
+    crits = (
+        await db.execute(
+            select(JobCriterion).where(
+                JobCriterion.user_id == user.id, JobCriterion.deleted_at.is_(None),
+                JobCriterion.tier == "unacceptable",
+            )
+        )
+    ).scalars().all()
+    blockers = active_blockers(clean_config(_load_settings().get("blockers")), prefs, wa, list(crits))
+
     # Head off the classic mis-score: a remote role whose posting lists
     # the employer's office city. Without the note, evaluators punish
     # "location" for being far from the candidate even though the
@@ -2627,6 +2659,7 @@ async def run_jev_score(
     return await score_job_fit(
         api_key,
         job_state=job_state,
+        blockers=blockers,
         activity=(
             f"job:{job.id}",
             f"Jev score — {job.title or 'job'}" + (f" @ {org_name}" if org_name else ""),
@@ -2645,6 +2678,46 @@ def _override_fit_with_jev(job: TrackedJob, jev_data: dict) -> None:
     fs["score_engine"] = "jev"
     fs["scored_by"] = "jev"
     job.fit_summary = fs
+    apply_jev_verdict(job)
+
+
+def apply_jev_verdict(job: TrackedJob, criteria_by_id: Optional[dict] = None) -> bool:
+    """(Re)compute a Jev-scored job's GO / MAYBE / NO-GO under the current
+    settings: hard-blocker answers stored on the analysis, plus blockers
+    the posting's structured fields violate (deterministic breakdown in
+    fit_summary). No API call. Moves the job to not_interested when
+    Settings → Jev scoring → auto not-interested says so. Returns True
+    when the job was moved."""
+    from app.skills.jev import _load_settings, verdict
+    from app.skills.jev_blockers import auto_target, clean_config, data_vetoes
+
+    jda = job.jd_analysis if isinstance(job.jd_analysis, dict) else None
+    if not jda or jda.get("engine") != "jev":
+        return False
+    cfg = clean_config(_load_settings().get("blockers"))
+    stored = [b for b in (jda.get("blockers") or []) if b.get("source") != "data"]
+    analysis = {**jda, "blockers": data_vetoes(job.fit_summary, cfg) + stored}
+    v = verdict(analysis, criteria_by_id)
+    job.jd_analysis = {**jda, **v}
+    if auto_target(cfg["auto_not_interested"], job.status, v):
+        from sqlalchemy.orm import object_session
+
+        prior = job.status
+        job._status_source = "jev"
+        job.status = "not_interested"
+        sess = object_session(job)
+        if sess is not None:
+            why = "; ".join(v.get("nogo_reasons") or []) or "NO-GO"
+            sess.add(
+                ApplicationEvent(
+                    tracked_job_id=job.id,
+                    event_type=_status_to_event_type("not_interested"),
+                    event_date=datetime.now(tz=timezone.utc),
+                    details_md=f"Status changed: `{prior}` → `not_interested`. Jev NO-GO — {why}.",
+                )
+            )
+        return True
+    return False
 
 
 def _apply_jd_analysis_to_job(job: TrackedJob, data: dict) -> None:

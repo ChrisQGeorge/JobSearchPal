@@ -261,6 +261,8 @@ export type TrackedJobSummary = {
   // Jev's overall apply verdict; null unless the analysis came from Jev.
   jev_recommendation?: "go" | "maybe" | "no-go" | null;
   jev_apply_probability?: number | null;
+  // A hard blocker vetoed the job (always NO-GO).
+  jev_veto?: boolean;
   // OTHER jobs at the same company with an active (submitted, open)
   // application.
   same_company_active?: { id: number; title: string; status: string }[];
@@ -463,6 +465,19 @@ export type JdAnalysis = {
   engine?: string | null;
   confidence?: number | null;
   apply_probability?: number | null;
+  // Hard-blocker answers + the verdict's reasons.
+  veto?: boolean | null;
+  blockers?: Array<{
+    id: string;
+    key: string;
+    label: string;
+    value?: string | null;
+    p?: number | null;
+    source?: "jev" | "data";
+    state?: "veto" | "possible" | "clear" | "off";
+  }> | null;
+  nogo_reasons?: string[] | null;
+  maybe_reasons?: string[] | null;
   // Per-dimension Jev subscores; fit_score is their average.
   scores?: Record<
     string,

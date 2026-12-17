@@ -2,11 +2,13 @@
 
 // Settings → Jev Scoring: the five scoring dimensions Jev is asked on,
 // fully editable — instructions, the ordered worst→best criteria levels,
-// and each dimension's weight in the overall average. The candidate
-// profile block and the apply yes/no judgment stay fixed by design.
+// each dimension's weight and minimum, the worth-applying question, and
+// the hard blockers (HardBlockersCard). The candidate profile block sent
+// to Jev stays fixed by design.
 
 import { useEffect, useState } from "react";
 import { api, ApiError } from "@/lib/api";
+import { BlockerSettings, HardBlockersCard, blockerPayload } from "./HardBlockersCard";
 
 type JevDimension = {
   key: string;
@@ -14,6 +16,7 @@ type JevDimension = {
   instructions: string;
   criteria: string[];
   weight: number;
+  floor: number;
   overridden: boolean;
   default_instructions: string;
   default_criteria: string[];
@@ -43,6 +46,8 @@ type JevSettings = {
   email_questions?: EmailQuestion[];
   unacceptable_industries?: string[];
   limits?: { min_criteria: number; max_criteria: number; max_weight: number };
+  blockers?: BlockerSettings;
+  reverdict?: { jobs: number; changed: number; moved_not_interested: number };
 };
 
 export function JevScoringPanel() {
@@ -57,6 +62,7 @@ export function JevScoringPanel() {
   const [apply, setApply] = useState<ApplyQuestion | null>(null);
   const [blockedIndustries, setBlockedIndustries] = useState<string[]>([]);
   const [emailQs, setEmailQs] = useState<EmailQuestion[]>([]);
+  const [blockers, setBlockers] = useState<BlockerSettings | null>(null);
 
   useEffect(() => {
     api
@@ -67,6 +73,7 @@ export function JevScoringPanel() {
         if (s.apply) setApply(s.apply);
         setBlockedIndustries(s.unacceptable_industries ?? []);
         setEmailQs(s.email_questions ?? []);
+        setBlockers(s.blockers ?? null);
       })
       .catch(() => setMsg("Could not load Jev scoring settings."));
   }, []);
@@ -88,12 +95,14 @@ export function JevScoringPanel() {
         { instructions: string; criteria: string[] }
       > = {};
       const weights: Record<string, number> = {};
+      const floors: Record<string, number> = {};
       for (const d of dims) {
         overrides[d.key] = {
           instructions: d.instructions.trim(),
           criteria: d.criteria.map((c) => c.trim()).filter(Boolean),
         };
         weights[d.key] = d.weight;
+        floors[d.key] = d.floor;
       }
       const out = await api.put<JevSettings>("/api/v1/jev/scoring-settings", {
         overrides,
@@ -107,6 +116,8 @@ export function JevScoringPanel() {
               nogo_threshold: apply.nogo_threshold,
             }
           : undefined,
+        floors,
+        blockers: blockers ? blockerPayload(blockers) : undefined,
         email_questions: emailQs.length
           ? Object.fromEntries(emailQs.map((q) => [q.key, q.text.trim()]))
           : undefined,
@@ -114,7 +125,15 @@ export function JevScoringPanel() {
       setDims(out.dimensions);
       if (out.apply) setApply(out.apply);
       if (out.email_questions) setEmailQs(out.email_questions);
-      setMsg("Saved. The next score run (or a bulk Rescore) uses these prompts.");
+      if (out.blockers) setBlockers(out.blockers);
+      const r = out.reverdict;
+      setMsg(
+        "Saved. New prompts and newly switched-on blockers apply from the next score (or a bulk Rescore)." +
+          (r
+            ? ` Verdicts re-checked on ${r.jobs} scored jobs from their stored answers: ${r.changed} changed` +
+              (r.moved_not_interested ? `, ${r.moved_not_interested} marked not interested.` : ".")
+            : ""),
+      );
     } catch (e) {
       setMsg(
         e instanceof ApiError
@@ -175,9 +194,12 @@ export function JevScoringPanel() {
             ) : null}
           </div>
           <p className="text-[11px] text-corp-muted">
-            A separate yes/no question in the same Jev call. Its probability sets the
-            recommendation: GO at or above the GO threshold, NO-GO at or below the
-            NO-GO threshold, MAYBE in between. It doesn&apos;t change the fit score.
+            The verdict, in order: a hard blocker fired → NO-GO (vetoed); a dimension under
+            its minimum → NO-GO; this question at or below the NO-GO threshold → NO-GO; a
+            possible blocker or this question under the GO threshold → MAYBE; otherwise GO.
+            Every NO-GO lists its reasons on the job. This question only judges whether
+            you&apos;re a plausible hire; blockers are asked separately below. It doesn&apos;t
+            change the fit score.
           </p>
           <div>
             <label className="jsp-label">Question</label>
@@ -245,16 +267,11 @@ export function JevScoringPanel() {
               <span className="text-corp-danger">NO-GO must be below GO.</span>
             ) : null}
           </div>
-          <div className="text-[11px] text-corp-muted">
-            Blocked industries Jev treats as a hard no:{" "}
-            {blockedIndustries.length ? (
-              <span className="text-corp-text">{blockedIndustries.join(", ")}</span>
-            ) : (
-              <span>none</span>
-            )}{" "}
-            — edit them on Settings → Criteria List (category Industry, tier unacceptable).
-          </div>
         </div>
+      ) : null}
+
+      {blockers ? (
+        <HardBlockersCard value={blockers} onChange={(b) => { setBlockers(b); setMsg(null); }} disabled={saving} />
       ) : null}
 
       {dims.map((d) => {
@@ -272,6 +289,22 @@ export function JevScoringPanel() {
                 </span>
               ) : null}
               <div className="ml-auto flex items-center gap-1.5">
+                <label className="text-[10px] uppercase tracking-wider text-corp-muted">
+                  Minimum
+                </label>
+                <input
+                  type="number"
+                  className="jsp-input text-xs py-1 w-20"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={d.floor}
+                  onChange={(e) =>
+                    patchDim(d.key, { floor: Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0))) })
+                  }
+                  disabled={saving}
+                  title="A subscore under this makes the job NO-GO, with the reason shown. 0 = no minimum."
+                />
                 <label className="text-[10px] uppercase tracking-wider text-corp-muted">
                   Weight
                 </label>

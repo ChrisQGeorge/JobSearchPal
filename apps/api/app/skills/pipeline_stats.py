@@ -59,11 +59,12 @@ def compute(
     outcomes = {k: 0 for k in ("active", "offer", "won", "lost", "ghosted", "withdrawn", "archived", "not_interested", "other")}
     lost_by_stage = {k: 0 for k in RANK if k != "won"}
     never_interested = {k: 0 for k in ("waiting_review", "reviewed", "not_interested_you", "not_interested_auto_apply",
+                                        "not_interested_jev",
                                         "archived_auto", "archived_you", "other")}
     interested_not_applied = {k: 0 for k in ("still_open", "awaiting_human", "not_interested_you",
                                               "not_interested_auto_apply", "archived_auto", "archived_you", "other")}
     closures = {k: 0 for k in ("archived_auto", "archived_you", "ghosted_auto", "ghosted_you",
-                                "not_interested_auto_apply", "not_interested_you", "lost", "withdrawn")}
+                                "not_interested_auto_apply", "not_interested_jev", "not_interested_you", "lost", "withdrawn")}
     to_response: list[float] = []
     to_interview: list[float] = []
     to_rejection: list[float] = []
@@ -84,6 +85,8 @@ def compute(
         cur_src = next((src for to, _at, src in reversed(rows) if to == status), "app")
         by_auto = cur_src in AUTO_SOURCES
         by_auto_apply = cur_src in AUTO_APPLY_SOURCES
+        ni_key = ("not_interested_auto_apply" if by_auto_apply
+                  else "not_interested_jev" if cur_src == "jev" else "not_interested_you")
 
         stage_n["tracked"] += 1
         if reached - {"to_review"}:
@@ -102,7 +105,7 @@ def compute(
         elif status == "ghosted":
             closures["ghosted_auto" if by_auto else "ghosted_you"] += 1
         elif status == "not_interested":
-            closures["not_interested_auto_apply" if by_auto_apply else "not_interested_you"] += 1
+            closures[ni_key] += 1
         elif status in ("lost", "withdrawn"):
             closures[status] += 1
 
@@ -146,7 +149,7 @@ def compute(
             elif status in ("reviewed", "watching"):
                 never_interested["reviewed"] += 1
             elif status == "not_interested":
-                never_interested["not_interested_auto_apply" if by_auto_apply else "not_interested_you"] += 1
+                never_interested[ni_key] += 1
             elif status == "archived":
                 never_interested["archived_auto" if by_auto else "archived_you"] += 1
             else:
