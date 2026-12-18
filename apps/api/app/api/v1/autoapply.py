@@ -773,6 +773,9 @@ AGENT_TOOLS: list[dict] = [
     {"name": "ask_user",
      "description": "Hand the job to the user and END this attempt: the job goes to their awaiting-human list with your question as the reason (put every missing answer in it), and the next attempt gets their resolution. in_browser=true when it's a site problem (CAPTCHA, verification code, an account you can't create, a widget or page you can't get past) — say exactly what and where. Returns PARKED; stop then.",
      "inputSchema": _obj({"question": _S, "in_browser": {"type": "boolean"}}, ["question"])},
+    {"name": "wait_for_email_code",
+     "description": "A site just emailed a verification code or link (sign-up confirmation, login code, 'verify your email'): trigger the email FIRST (submit the form / click 'send code'), then call this. It watches the applicant's inbox for mail that arrived in the last few minutes and returns the newest matching emails with the codes and verification links found in them. hint = the company or site name (e.g. 'workday', 'greenhouse', 'Acme') to pick the right email. Type the code into the page, or open the link with the browser. Only ask_user if this returns nothing.",
+     "inputSchema": _obj({"hint": _S, "max_wait_seconds": {"type": "integer"}})},
     {"name": "request_submit_approval",
      "description": "Before the final submit: summarize what you entered and wait for the user. Returns 'APPROVED…' or 'REJECTED: <note>'. Not needed when auto-submit is on (returns APPROVED immediately).",
      "inputSchema": _obj({"summary": _S}, ["summary"])},
@@ -798,6 +801,31 @@ async def _agent_tool(run_id: int, user_id: int, name: str, a: dict) -> tuple[An
         if not q:
             return "question is required", True
         return await aa.park_for_question(run_id, q, label, bool(a.get("in_browser"))), False
+    if name == "wait_for_email_code":
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        from urllib.parse import urlparse
+
+        from app.skills.email_automation import wait_for_verification_email
+
+        hint = str(a.get("hint") or "").strip()[:200]
+        if not hint:
+            async with Session() as db:
+                run = await db.get(ApplyRun, run_id)
+                hint = urlparse((run.apply_url if run else "") or "").hostname or ""
+        try:
+            wait = int(a.get("max_wait_seconds") or 300)
+        except (TypeError, ValueError):
+            wait = 300
+        await aa.add_step(run_id, "progress", {"text": f"Watching the inbox for a verification email ({hint or 'any sender'})…"})
+        aa._emit(run_id, label, {"kind": "text", "text": "Waiting for a verification email…"})
+        # Mail sent just before the call counts: the agent triggers the
+        # email, then asks.
+        out = await wait_for_verification_email(user_id, _dt.now(_tz.utc) - _td(minutes=5), hint, wait)
+        n = len(out.get("messages") or [])
+        await aa.add_step(run_id, "progress", {"text": (
+            out.get("error") or (f"Found {n} verification email(s)." if out.get("found") else "No verification email arrived.")
+        )})
+        return out, bool(out.get("error"))
     if name == "request_submit_approval":
         summary = str(a.get("summary") or "").strip()
         async with Session() as db:

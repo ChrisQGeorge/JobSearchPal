@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1 import api_credentials as api_credentials_router
 from app.api.v1 import auth as auth_router
 from app.api.v1 import autoapply as autoapply_router
+from app.api.v1 import workflow as workflow_router
 from app.api.v1 import browser_view as browser_view_router
 from app.api.v1 import auth_claude as auth_claude_router
 from app.api.v1 import companion as companion_router
@@ -36,6 +37,7 @@ from app.core.config import settings
 from app.skills.email_automation import run_forever as run_gmail_poller
 from app.skills.outbox import run_forever as run_outbox_sync
 from app.skills.autoapply import run_forever as run_autoapply
+from app.skills.workflow import run_forever as run_workflow
 from app.skills.queue_worker import run_forever as run_queue_worker
 from app.sources.poller import run_forever as run_source_poller
 
@@ -54,8 +56,9 @@ async def lifespan(app: FastAPI):
     gmail_task = asyncio.create_task(run_gmail_poller(), name="gmail-poller")
     outbox_task = asyncio.create_task(run_outbox_sync(), name="outbox-sync")
     autoapply_task = asyncio.create_task(run_autoapply(), name="auto-apply")
+    workflow_task = asyncio.create_task(run_workflow(), name="workflow")
     log.info("Started job-fetch-queue, source-poller, gmail-poller, outbox-sync and auto-apply workers")
-    tasks = (monitor_task, task, poller_task, gmail_task, outbox_task, autoapply_task)
+    tasks = (monitor_task, task, poller_task, gmail_task, outbox_task, autoapply_task, workflow_task)
     try:
         yield
     finally:
@@ -225,6 +228,7 @@ app.include_router(email_ingest_router.router, prefix="/api/v1")
 app.include_router(game_router.router, prefix="/api/v1")
 app.include_router(outbox_router.router, prefix="/api/v1")
 app.include_router(autoapply_router.router, prefix="/api/v1")
+app.include_router(workflow_router.router, prefix="/api/v1")
 # Live view of the auto-apply browser (Caddy routes /browser-view/* here).
 app.include_router(browser_view_router.router)
 sources_router.register(app)

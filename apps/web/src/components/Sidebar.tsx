@@ -12,6 +12,7 @@ const NAV = [
   { href: "/leads", label: "Job Leads" },
   { href: "/jobs/pipeline", label: "Review & Apply" },
   { href: "/apply", label: "Auto Apply" },
+  { href: "/workflow", label: "Workflow" },
   { href: "/inbox", label: "Email Inbox" },
   { href: "/queue", label: "Companion Activity" },
   { href: "/studio", label: "Document Studio" },

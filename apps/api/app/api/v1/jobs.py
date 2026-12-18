@@ -1083,6 +1083,7 @@ async def _update_job_once(
     job_id: int,
     payload: TrackedJobUpdate,
     user: User,
+    status_source: str = "user",
 ) -> TrackedJob:
     job = await _get_owned_job(db, job_id, user.id)
     data = payload.model_dump(exclude_unset=True)
@@ -1095,7 +1096,7 @@ async def _update_job_once(
 
     prior_status = job.status
     prior_resolution = (job.awaiting_human_resolution or "").strip()
-    job._status_source = "user"  # type: ignore[attr-defined]  (status history)
+    job._status_source = status_source  # type: ignore[attr-defined]  (status history)
     for k, v in data.items():
         setattr(job, k, v)
 
@@ -1214,8 +1215,17 @@ async def bulk_change_status(
 ) -> dict:
     """Set `status` on every listed job (same side effects as a single
     PUT) and remember the previous values so the run can be undone."""
+    return await bulk_set_status(db, user, payload.ids, payload.status)
+
+
+async def bulk_set_status(
+    db: AsyncSession, user: User, ids: list[int], status: str, source: str = "user"
+) -> dict:
+    """bulk_change_status for internal callers (the workflow engine);
+    `source` tags the status history. Undoable from the tracker."""
     import uuid as _uuid
 
+    payload = BulkStatusIn(ids=ids, status=status)
     _validate_status(payload.status)
     rows = (
         await db.execute(
@@ -1238,7 +1248,7 @@ async def bulk_change_status(
         try:
             for attempt in range(3):
                 try:
-                    await _update_job_once(db, jid, TrackedJobUpdate(status=payload.status), user)
+                    await _update_job_once(db, jid, TrackedJobUpdate(status=payload.status), user, source)
                     break
                 except Exception as exc:
                     if _is_deadlock(exc) and attempt < 2:
@@ -1341,7 +1351,7 @@ async def undo_bulk_change(
                 JobStatusChange.tracked_job_id.in_(undone_ids),
                 JobStatusChange.to_status == op["status"],
                 JobStatusChange.changed_at >= datetime.fromisoformat(op["at"]) - timedelta(seconds=5),
-                JobStatusChange.source == "user",
+                JobStatusChange.source.in_(("user", "workflow")),
             )
             .values(undone=True)
             .execution_options(synchronize_session=False)

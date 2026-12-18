@@ -45,6 +45,7 @@ ACTIONS: tuple[tuple[str, str], ...] = (
     ("interview_retro", "Interview retro"),
     ("autofill", "Application autofill"),
     ("auto_apply", "Auto-apply (browser agent — needs a strong model)"),
+    ("human_audit", "Workflow question auditor (answers parked auto-apply questions from your data)"),
     ("strategy", "Strategy briefing"),
 )
 _VALID_KEYS = frozenset(k for k, _ in ACTIONS)
@@ -58,6 +59,7 @@ _VALID_KEYS = frozenset(k for k, _ in ACTIONS)
 # this: an `ext:` model configured for a non-listed action falls back to
 # ANTHROPIC_DEFAULT_MODEL with a logged warning.
 EXT_COMPATIBLE_ACTIONS = frozenset({
+    "human_audit",       # self-contained: question + saved data inlined
     "fetch",             # parse stage is no-tool; WebFetch fallback reroutes to Claude
     "tailor_resume",
     "tailor_cover_letter",

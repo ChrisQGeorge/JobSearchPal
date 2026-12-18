@@ -316,6 +316,122 @@ def fetch_new_messages(cfg: dict, password: str) -> dict:
             pass
 
 
+# ---- Verification codes (auto-apply) ---------------------------------------
+#
+# The auto-apply agent asks for the sign-up / login code a site just
+# emailed (tool wait_for_email_code). This searches the inbox directly —
+# NOT through the job-related pre-filter, which drops these — for mail
+# that arrived after the agent triggered it, and pulls out codes and
+# verification links. Read-only (BODY.PEEK), never marks anything read.
+
+_CODE_RES = [
+    re.compile(r"(?:code|passcode|pin|otp|one[- ]time|verification|security)[^\n]{0,60}?\b(?=[A-Z0-9]*[0-9])([A-Z0-9]{4,10})\b", re.I),
+    re.compile(r"^\s*([0-9]{4,8})\s*$", re.M),
+    re.compile(r"\b([0-9]{3}[- ][0-9]{3})\b"),
+]
+_LINK_RE = re.compile(r"https?://[^\s)\]>\"']+", re.I)
+_VERIFY_WORDS = ("verif", "confirm", "activat", "validat", "token", "magic", "login", "signin", "sign-in", "reset")
+_NOT_CODES = {"CODE", "VERIFY", "PLEASE", "THANKS", "EMAIL", "HELLO", "LOGIN"}
+
+
+def extract_codes(text: str) -> tuple[list[str], list[str]]:
+    """(codes, verification_links) found in an email body/subject."""
+    codes: list[str] = []
+    for rx in _CODE_RES:
+        for m in rx.finditer(text or ""):
+            c = m.group(1).strip()
+            if c.upper() in _NOT_CODES or not any(ch.isdigit() for ch in c):
+                continue
+            if c not in codes:
+                codes.append(c)
+    links: list[str] = []
+    for m in _LINK_RE.finditer(text or ""):
+        url = m.group(0).rstrip(".,;")
+        if any(w in url.lower() for w in _VERIFY_WORDS) and url not in links:
+            links.append(url)
+    return codes[:5], links[:5]
+
+
+def find_verification_messages(cfg: dict, password: str, since: datetime, hint: str = "") -> list[dict]:
+    """Blocking — call via asyncio.to_thread. Messages that arrived at or
+    after `since` (newest first), each with extracted codes/links and a
+    `matches_hint` flag (hint words found in sender/subject/body)."""
+    conn = imaplib.IMAP4_SSL(cfg["imap_host"], int(cfg["imap_port"]), timeout=IMAP_TIMEOUT)
+    try:
+        conn.login(cfg["username"], password)
+        typ, _ = conn.select(f'"{cfg["folder"]}"', readonly=True)
+        if typ != "OK":
+            raise RuntimeError(f"Folder/label '{cfg['folder']}' not found")
+        day = (since - timedelta(days=1)).strftime("%d-%b-%Y")
+        typ, data = conn.uid("SEARCH", None, "SINCE", day)
+        uids = sorted((int(u) for u in (data[0] or b"").split()), reverse=True)[:25]
+        words = [w for w in re.split(r"[^a-z0-9]+", (hint or "").lower()) if len(w) >= 3 and w not in ("www", "com", "the", "jobs", "careers")]
+        out = []
+        for uid in uids:
+            typ, parts = conn.uid("FETCH", str(uid), "(BODY.PEEK[])")
+            raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
+            if not raw:
+                continue
+            m = email.message_from_bytes(raw, policy=email.policy.default)
+            try:
+                received = parsedate_to_datetime(m.get("Date")) if m.get("Date") else None
+            except (TypeError, ValueError):
+                received = None
+            if received is not None and received.tzinfo is None:
+                received = received.replace(tzinfo=timezone.utc)
+            if received is None or received < since:
+                continue
+            frm, subj, body = str(m.get("From") or ""), str(m.get("Subject") or ""), _body_text(m)
+            codes, links = extract_codes(f"{subj}\n{body}")
+            hay = f"{frm} {subj} {body[:4000]}".lower()
+            out.append({
+                "from": frm[:200], "subject": subj[:300],
+                "received_at": received.isoformat(timespec="seconds"),
+                "codes": codes, "links": links,
+                "matches_hint": bool(words) and any(w in hay for w in words),
+                "snippet": re.sub(r"\s+", " ", body)[:600],
+            })
+        return out
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+async def wait_for_verification_email(
+    user_id: int, since: datetime, hint: str = "", max_wait_seconds: int = 300, poll_seconds: int = 15
+) -> dict:
+    """Poll the inbox until a fresh email with a code or verification link
+    arrives (preferring ones that match `hint`), or time runs out. Holds
+    no DB session while waiting."""
+    from app.api.v1.api_credentials import get_user_secret
+    from app.core.database import BgSessionLocal as SessionLocal
+
+    cfg = get_settings(user_id)
+    if not cfg.get("username"):
+        return {"error": "The email inbox isn't set up (Settings → Email automation), so codes can't be read."}
+    async with SessionLocal() as db:
+        password = await get_user_secret(db, user_id, PROVIDER)
+    if not password:
+        return {"error": "No Gmail app password saved (Settings → Email automation)."}
+    deadline = asyncio.get_running_loop().time() + max(15, min(int(max_wait_seconds), 900))
+    last: list[dict] = []
+    while True:
+        try:
+            last = await asyncio.to_thread(find_verification_messages, cfg, password, since, hint)
+        except Exception as exc:
+            return {"error": f"Couldn't read the inbox: {type(exc).__name__}: {exc}"[:400]}
+        useful = [m for m in last if m["codes"] or m["links"]]
+        best = [m for m in useful if m["matches_hint"]] or ([] if hint else useful)
+        if best:
+            return {"found": True, "messages": best[:3]}
+        if asyncio.get_running_loop().time() >= deadline:
+            return {"found": False, "messages": (useful or last)[:3],
+                    "note": "No matching verification email arrived in time. Shown: the newest mail since the request, if any."}
+        await asyncio.sleep(poll_seconds)
+
+
 def test_imap(cfg: dict, password: str) -> str:
     conn = imaplib.IMAP4_SSL(cfg["imap_host"], int(cfg["imap_port"]), timeout=IMAP_TIMEOUT)
     try:
