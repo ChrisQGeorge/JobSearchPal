@@ -2,8 +2,9 @@
 
 // Workflow — the job pipeline, automated end to end once you trust it:
 // import → add to tracker → Jev score → triage → documents → auto-apply →
-// question audit. Every step has its own switch; the cycle (steps 2, 4,
-// 5, 6) runs on a timer while the workflow is on, or on demand here.
+// question audit. Every step has its own switch. Event-driven: new leads,
+// finished scores, interested jobs, finished documents and parked
+// questions each trigger the next step (lead sources keep their timers).
 // Backend: app/skills/workflow.py, /api/v1/workflow.
 
 import Link from "next/link";
@@ -15,7 +16,6 @@ import { TriageRules, type Rule } from "./_TriageRules";
 
 type Config = {
   enabled: boolean;
-  cycle_hours: number;
   promote: { enabled: boolean; use_filters: boolean; dedupe: boolean; applied_before: "skip" | "dismiss" | "add"; max_per_cycle: number };
   triage: { enabled: boolean; rules: Rule[] };
   tailor: { enabled: boolean; doc_types: string[]; scope: "all" | "top"; n: number; min_score: number; max_per_cycle: number };
@@ -28,7 +28,7 @@ type Config = {
 type HistoryEntry = { at: string; trigger: string; dry_run?: boolean; steps: Record<string, unknown> };
 type View = {
   config: Config;
-  state: { last_cycle_at?: string; history?: HistoryEntry[] };
+  state: { last_run_at?: string; history?: HistoryEntry[] };
   condition_types: Record<string, string>;
   running: boolean;
   counts: Record<string, number> & { sources: { total: number; enabled: number } };
@@ -274,11 +274,8 @@ export default function WorkflowPage() {
               />
               Run the workflow automatically
             </label>
-            <span className="text-xs text-corp-muted flex items-center gap-1.5">
-              every
-              <input type="number" min={0.5} max={168} step={0.5} className={num} style={{ width: "4.5rem" }}
-                value={cfg.cycle_hours} onChange={(e) => set("cycle_hours", Number(e.target.value) || 6)} />
-              hours · last run {when(view.state.last_cycle_at)}
+            <span className="text-xs text-corp-muted">
+              last activity {when(view.state.last_run_at)}
               {view.running ? <span className="text-corp-accent"> · running now</span> : null}
             </span>
             <span className="ml-auto flex gap-2">
@@ -286,17 +283,18 @@ export default function WorkflowPage() {
                 {busy === "preview" ? "Previewing…" : "Preview"}
               </button>
               <button type="button" className="jsp-btn-primary text-xs" disabled={!!busy} onClick={() => run(null, false)}>
-                {busy === "run" ? "Running…" : "Run now"}
+                {busy === "run" ? "Running…" : "Run every step now"}
               </button>
             </span>
           </div>
           <p className="text-[11px] text-corp-muted">
-            Each run adds new leads to the tracker, triages scored jobs, starts documents for interested jobs
-            and queues the ones with documents ready for auto-apply, in that order, so a job usually moves
-            one step per run. Jev scoring happens as soon as a job is added, and the question auditor checks
-            every minute. Preview shows what a run would do without changing anything. Status changes made
-            here are marked &ldquo;workflow&rdquo; in each job&apos;s history and can be undone from the Job
-            Tracker like any bulk change.
+            No timer of its own: each event sets off the next step. New leads from a source&apos;s poll →
+            added to the tracker → Jev scores them → once that batch is scored, triage → a job that becomes
+            interested (by a rule or by you) gets its documents → when they&apos;re done it goes to auto-apply →
+            a question the agent parks goes to the auditor. Only lead import runs on a schedule, set per source.
+            Turning the workflow on (or saving) catches up on everything already waiting. Preview shows what
+            running every step now would do, without changing anything. Status changes made here are marked
+            &ldquo;workflow&rdquo; in each job&apos;s history and can be undone from the Job Tracker like any bulk change.
           </p>
           {dirty || niDirty ? (
             <div className="flex items-center gap-2">
@@ -345,7 +343,7 @@ export default function WorkflowPage() {
           </section>
         ) : null}
 
-        <Step n={1} title="Import leads on a schedule" fixed="each source polls on its own timer"
+        <Step n={1} title="Import leads (starts the chain)" fixed="each source polls on its own timer"
           badge={<Count v={c.sources?.enabled} label={`of ${c.sources?.total ?? 0} sources on`} />}>
           {sources.length ? (
             <div className="divide-y divide-corp-border/50">
@@ -380,7 +378,7 @@ export default function WorkflowPage() {
           </p>
         </Step>
 
-        <Step n={2} title="Add leads that pass your filters to the tracker" on={cfg.promote.enabled}
+        <Step n={2} title="New leads that pass your filters → tracker" on={cfg.promote.enabled}
           onToggle={(v) => set("promote", { ...cfg.promote, enabled: v })}
           badge={<Count v={c.leads_ready} label="leads ready to add" />}>
           <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -407,7 +405,7 @@ export default function WorkflowPage() {
               At most
               <input type="number" min={1} max={500} className={num} style={{ width: "4.5rem" }} value={cfg.promote.max_per_cycle}
                 onChange={(e) => set("promote", { ...cfg.promote, max_per_cycle: Number(e.target.value) || 1 })} />
-              per run
+              at a time
             </label>
           </div>
           <details>
@@ -435,13 +433,14 @@ export default function WorkflowPage() {
           </p>
         </Step>
 
-        <Step n={4} title="Triage scored jobs" on={cfg.triage.enabled}
+        <Step n={4} title="Batch scored → triage" on={cfg.triage.enabled}
           onToggle={(v) => set("triage", { ...cfg.triage, enabled: v })}
           badge={<Count v={c.to_review} label="waiting for review" />}>
           <p className="text-[11px] text-corp-muted">
             Applies to Jev-scored jobs that are still &ldquo;to review&rdquo;. Rules run top to bottom and a job takes
-            the first rule it matches; jobs no rule matches stay waiting for your review. &ldquo;Only the top N&rdquo;
-            picks the N best Jev scores among the jobs the rule matches in each run (so N per run, not N ever).
+            the first rule it matches; jobs no rule matches stay waiting for your review. Triage runs once each batch
+            of new jobs has finished scoring, and &ldquo;only the top N&rdquo; picks the N best Jev scores among the
+            waiting jobs the rule matches at that moment (so N per batch, not N ever).
             Use Preview to check before turning the workflow on.
           </p>
           <TriageRules rules={cfg.triage.rules} types={view.condition_types}
@@ -454,7 +453,7 @@ export default function WorkflowPage() {
           </div>
         </Step>
 
-        <Step n={5} title="Tailor documents for interested jobs" on={cfg.tailor.enabled}
+        <Step n={5} title="Job becomes interested → tailor documents" on={cfg.tailor.enabled}
           onToggle={(v) => set("tailor", { ...cfg.tailor, enabled: v })}
           badge={<Count v={c.interested} label="interested" />}>
           <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -464,7 +463,7 @@ export default function WorkflowPage() {
               At most
               <input type="number" min={1} max={200} className={num} style={{ width: "4.5rem" }} value={cfg.tailor.max_per_cycle}
                 onChange={(e) => set("tailor", { ...cfg.tailor, max_per_cycle: Number(e.target.value) || 1 })} />
-              documents per run
+              documents at a time
             </label>
           </div>
           {scopeRow(cfg.tailor, (p) => set("tailor", { ...cfg.tailor, ...p }), "")}
@@ -475,7 +474,7 @@ export default function WorkflowPage() {
           </p>
         </Step>
 
-        <Step n={6} title="Send ready jobs to auto-apply" on={cfg.apply.enabled}
+        <Step n={6} title="Documents ready → auto-apply" on={cfg.apply.enabled}
           onToggle={(v) => set("apply", { ...cfg.apply, enabled: v })}
           badge={<><Count v={c.apply_queue} label="in the apply queue" /><Count v={c.applying} label="applying" /></>}>
           <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -490,7 +489,7 @@ export default function WorkflowPage() {
               At most
               <input type="number" min={1} max={200} className={num} style={{ width: "4.5rem" }} value={cfg.apply.max_per_cycle}
                 onChange={(e) => set("apply", { ...cfg.apply, max_per_cycle: Number(e.target.value) || 1 })} />
-              per run
+              at a time
             </label>
           </div>
           {scopeRow(cfg.apply, (p) => set("apply", { ...cfg.apply, ...p }), "")}
@@ -518,7 +517,7 @@ export default function WorkflowPage() {
           </div>
         </Step>
 
-        <Step n={7} title="Audit questions the agent couldn't answer" on={cfg.audit.enabled}
+        <Step n={7} title="Agent parks a question → audit" on={cfg.audit.enabled}
           onToggle={(v) => set("audit", { ...cfg.audit, enabled: v })}
           badge={<Count v={c.awaiting_human} label="waiting for you" />}>
           <p className="text-xs text-corp-muted">

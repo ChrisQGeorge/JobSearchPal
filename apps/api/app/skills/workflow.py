@@ -15,11 +15,20 @@
                   looks for the answer in your saved data; if it finds it,
                   it fills in the resolution, which re-queues the job.
 
-Steps 2, 4, 5 and 6 run together as a "cycle" every `cycle_hours` while
-the workflow is on (or on demand from the page). The audit runs every
-minute. Each step can be switched off on its own. Status changes are
-tagged "workflow" in the status history and can be undone from the
-tracker like any bulk change.
+Event-driven, no schedule of its own (lead sources keep their polling
+timers). While the workflow is on, each event triggers the next step:
+  new leads imported           → add      (kick from poller._insert_leads)
+  scoring finished (queue idle) → triage   (kick from the queue worker)
+  a job becomes interested     → documents + apply (kick from job updates)
+  a document finishes          → apply    (kick from the queue worker)
+  auto-apply parks a question  → audit    (kick from autoapply.settle_job)
+Kicks are debounced a few seconds so a burst (one poll's leads, one
+batch's scores) is handled as one run; triage waits until the user's
+fetch / score tasks are done, so "top N" is picked from the whole batch.
+Turning the workflow on (or saving it) and API start-up kick every step
+once to catch up. Each step can be switched off on its own. Status
+changes are tagged "workflow" in the status history and can be undone
+from the tracker like any bulk change.
 
 Config lives in User.preferences["workflow"]; the last runs in
 User.preferences["workflow_state"].
@@ -38,7 +47,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 log = logging.getLogger(__name__)
 
-TICK_SECONDS = 60
+DEBOUNCE_SECONDS = 15
+IDLE_RECHECK_SECONDS = 30
 HISTORY_KEEP = 25
 DOC_TYPES = ("resume", "cover_letter")
 REC_VALUES = ("go", "maybe", "no-go")
@@ -63,7 +73,6 @@ CONDITION_TYPES = {
 
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
-    "cycle_hours": 6,
     "promote": {"enabled": True, "use_filters": True, "dedupe": True, "applied_before": "skip", "max_per_cycle": 200},
     "triage": {"enabled": True, "rules": []},
     "tailor": {"enabled": False, "doc_types": ["resume", "cover_letter"], "scope": "all", "n": 10,
@@ -145,7 +154,6 @@ def clean_config(raw: Any) -> dict:
     p, t, d, a, au = sect("promote"), sect("triage"), sect("tailor"), sect("apply"), sect("audit")
     return {
         "enabled": bool(raw.get("enabled", False)),
-        "cycle_hours": _num(raw.get("cycle_hours"), 6, 0.5, 168),
         "promote": {
             "enabled": bool(p["enabled"]), "use_filters": bool(p["use_filters"]), "dedupe": bool(p["dedupe"]),
             "applied_before": p["applied_before"] if p["applied_before"] in ("skip", "dismiss", "add") else "skip",
@@ -197,14 +205,25 @@ def save_config(user: Any, raw: Any) -> dict:
     return cfg
 
 
-def _record(user: Any, entry: dict, *, cycle: bool) -> None:
+def _record(user: Any, entry: dict) -> None:
     st = dict(get_state(user))
     hist = list(st.get("history") or [])
     hist.insert(0, entry)
     st["history"] = hist[:HISTORY_KEEP]
-    if cycle:
-        st["last_cycle_at"] = entry["at"]
+    st["last_run_at"] = entry["at"]
     _set_pref(user, "workflow_state", st)
+
+
+def _did_something(steps: dict) -> bool:
+    for v in steps.values():
+        if isinstance(v, list) and v:
+            return True
+        if isinstance(v, dict) and (v.get("error") or any(
+            isinstance(v.get(k), int) and v.get(k)
+            for k in ("added", "dismissed_applied_before", "interested", "not_interested", "queued", "failed")
+        )):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -544,10 +563,11 @@ async def run_cycle(user_id: int, trigger: str = "schedule", only: Optional[list
             log.exception("workflow step %s failed for user %s", key, user_id)
             results[key] = {"error": f"{type(exc).__name__}: {exc}"[:400]}
     entry = {"at": started.isoformat(timespec="seconds"), "trigger": trigger, "dry_run": dry_run, "steps": results}
-    if not dry_run:
+    # Event runs that changed nothing aren't worth a history line.
+    if not dry_run and (trigger == "manual" or _did_something(results)):
         async with Session() as db:
             user = await db.get(User, user_id)
-            _record(user, entry, cycle=not only)
+            _record(user, entry)
             await db.commit()
     return entry
 
@@ -699,60 +719,149 @@ async def audit_pending(user_id: int, limit: int = 3) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Loop
+# Triggers
 # ---------------------------------------------------------------------------
 
-def _due(cfg: dict, state: dict, now: datetime) -> bool:
-    last = state.get("last_cycle_at")
-    if not last:
-        return True
-    try:
-        at = datetime.fromisoformat(last)
-    except ValueError:
-        return True
-    return now - at >= timedelta(hours=cfg["cycle_hours"])
-
-
+ALL_STEPS = ("promote", "triage", "tailor", "apply", "audit")
+_PENDING: dict[int, dict[str, float]] = {}   # user → step → time of latest kick
+_WAKE: Optional[asyncio.Event] = None
 RUNNING: set[int] = set()
+# Users with the workflow on (loaded at start-up, updated on save); kicks
+# for anyone else are dropped at once. None = not loaded yet (keep all).
+_ENABLED: Optional[set[int]] = None
 
 
-async def _tick() -> None:
+def set_enabled(user_id: int, on: bool) -> None:
+    if _ENABLED is not None:
+        (_ENABLED.add if on else _ENABLED.discard)(int(user_id))
+
+
+def kick(user_id: Optional[int], *steps: str) -> None:
+    """Something happened that the next workflow step should react to.
+    Cheap and safe to call from anywhere in the API process (whether or
+    not the workflow is on — the loop checks); never raises."""
+    if not user_id or (_ENABLED is not None and int(user_id) not in _ENABLED):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    now = loop.time()
+    pend = _PENDING.setdefault(int(user_id), {})
+    for st in steps or ALL_STEPS:
+        if st in ALL_STEPS:
+            pend[st] = now
+    if _WAKE is not None:
+        _WAKE.set()
+
+
+async def _scoring_busy(user_id: int) -> bool:
+    """Fetch / score tasks still queued or running for this user — triage
+    waits for the batch so top / bottom N sees all of it."""
+    from sqlalchemy import func
+
+    from app.models.jobs import JobFetchQueue
+
+    async with _session()() as db:
+        n = (await db.execute(
+            select(func.count()).select_from(JobFetchQueue).where(
+                JobFetchQueue.user_id == user_id, JobFetchQueue.kind.in_(("fetch", "score")),
+                JobFetchQueue.state.in_(("queued", "running")),
+            )
+        )).scalar_one()
+        await db.commit()
+    return bool(n)
+
+
+async def _handle(user_id: int, due: list[str]) -> None:
     from app.models.user import User
 
-    Session = _session()
-    async with Session() as db:
-        users = (await db.execute(select(User))).scalars().all()
-        todo = [(u.id, get_config(u), get_state(u)) for u in users if get_config(u)["enabled"]]
+    async with _session()() as db:
+        user = await db.get(User, user_id)
+        cfg = get_config(user) if user is not None else None
         await db.commit()
-    now = datetime.now(timezone.utc)
-    for uid, cfg, state in todo:
+    if not cfg or not cfg["enabled"]:
+        return
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if "audit" in due and cfg["audit"]["enabled"]:
+        done = await audit_pending(user_id)
+        if done:
+            async with _session()() as db:
+                u = await db.get(User, user_id)
+                _record(u, {"at": now, "trigger": "question parked", "steps": {"audit": done}})
+                await db.commit()
+    steps = [s for s in ("promote", "triage", "tailor", "apply") if s in due and cfg[s]["enabled"]]
+    if steps:
+        names = {"promote": "new leads", "triage": "scoring finished", "tailor": "job became interested",
+                 "apply": "documents ready"}
+        res = await run_cycle(user_id, ", ".join(names[s] for s in steps), steps)
+        st = res.get("steps") or {}
+        # Chain: triage that marked jobs interested → documents + apply.
+        if (st.get("triage") or {}).get("interested"):
+            kick(user_id, "tailor", "apply")
+
+
+async def _drain() -> None:
+    """Handle every user's kicks that have settled for DEBOUNCE_SECONDS
+    (triage also waits for that user's scoring to finish)."""
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    for uid in list(_PENDING):
         if uid in RUNNING:
             continue
+        pend = _PENDING.get(uid) or {}
+        due = [s for s, at in pend.items() if now - at >= DEBOUNCE_SECONDS]
+        if "triage" in due and await _scoring_busy(uid):
+            due.remove("triage")
+        if not due:
+            continue
+        for s in due:
+            pend.pop(s, None)
+        if not pend:
+            _PENDING.pop(uid, None)
         RUNNING.add(uid)
         try:
-            if cfg["audit"]["enabled"]:
-                done = await audit_pending(uid)
-                if done:
-                    async with Session() as db:
-                        u = await db.get(User, uid)
-                        _record(u, {"at": now.isoformat(timespec="seconds"), "trigger": "audit",
-                                    "steps": {"audit": done}}, cycle=False)
-                        await db.commit()
-            if _due(cfg, state, now):
-                await run_cycle(uid, "schedule")
+            await _handle(uid, due)
         except Exception:  # noqa: BLE001
-            log.exception("workflow tick failed for user %s", uid)
+            log.exception("workflow run failed for user %s (%s)", uid, due)
         finally:
             RUNNING.discard(uid)
 
 
+async def _kick_enabled_users() -> None:
+    global _ENABLED
+    from app.models.user import User
+
+    async with _session()() as db:
+        users = (await db.execute(select(User))).scalars().all()
+        ids = [u.id for u in users if get_config(u)["enabled"]]
+        await db.commit()
+    _ENABLED = set(ids)
+    for uid in ids:
+        kick(uid)
+
+
 async def run_forever() -> None:
-    await asyncio.sleep(30)  # let the API finish starting
+    global _WAKE
+    _WAKE = asyncio.Event()
+    await asyncio.sleep(20)  # let the API finish starting
+    try:
+        await _kick_enabled_users()  # catch up on anything missed while down
+    except Exception:  # noqa: BLE001
+        log.exception("workflow start-up kick failed")
     while True:
         try:
-            await _tick()
+            # Wake on a kick; re-check pending ones (debounce, scoring
+            # still busy) every few seconds while any are waiting.
+            timeout = 5 if _PENDING else IDLE_RECHECK_SECONDS
+            try:
+                await asyncio.wait_for(_WAKE.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+            _WAKE.clear()
+            await _drain()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
-            log.exception("workflow loop tick failed")
-        await asyncio.sleep(TICK_SECONDS)
+            log.exception("workflow loop failed")
+            await asyncio.sleep(5)

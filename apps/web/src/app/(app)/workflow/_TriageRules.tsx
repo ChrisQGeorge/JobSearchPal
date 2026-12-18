@@ -190,7 +190,7 @@ export function TriageRules({
                   <>
                     <input type="number" min={1} max={500} className={sel} style={{ width: "4rem" }}
                       value={r.rank.n} onChange={(e) => patch(i, { rank: { ...r.rank, n: Number(e.target.value) || 1 } })} />
-                    <span className="text-corp-muted">by Jev score, per run</span>
+                    <span className="text-corp-muted">by Jev score, per batch</span>
                   </>
                 ) : null}
               </span>

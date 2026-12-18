@@ -83,8 +83,11 @@ async def get_workflow(db: AsyncSession = Depends(get_db), user: User = Depends(
 @router.put("")
 async def put_workflow(payload: dict, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
     u = await db.get(User, user.id)
-    wf.save_config(u, payload.get("config", payload))
+    cfg = wf.save_config(u, payload.get("config", payload))
     await db.commit()
+    wf.set_enabled(u.id, cfg["enabled"])
+    if cfg["enabled"]:
+        wf.kick(u.id)  # catch up on everything waiting under the new settings
     return await _view(db, u)
 
 

@@ -418,6 +418,11 @@ async def _insert_leads(
                 source.slug_or_url,
             )
             return 0, str(exc), 0
+    if inserted:
+        # Workflow step 2 (add to tracker) reacts to new leads.
+        from app.skills.workflow import kick
+
+        kick(source.user_id, "promote")
     return inserted, None, auto_dismissed
 
 

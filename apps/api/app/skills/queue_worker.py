@@ -2230,6 +2230,12 @@ async def _process(item: JobFetchQueue) -> None:
                 await _fail(db, row, f"Unknown task kind '{kind}' — no handler registered")
         return
     await handler(item)
+    # Workflow triggers: a finished score → triage; a finished document →
+    # auto-apply. (Kicks are debounced; triage waits for the batch.)
+    if kind in ("score", "tailor"):
+        from app.skills.workflow import kick
+
+        kick(item.user_id, "triage" if kind == "score" else "apply")
 
 
 async def run_forever() -> None:

@@ -672,6 +672,11 @@ async def settle_job(db, run: ApplyRun, outcome: str, reason: str) -> None:
     prev = job.status
     job._status_source = "auto_apply"  # type: ignore[attr-defined]
     if outcome == "needs_human":
+        # Workflow step 7: the auditor looks for the answer in saved data.
+        from app.skills.workflow import kick
+
+        kick(run.user_id, "audit")
+    if outcome == "needs_human":
         job.awaiting_human_reason = f"Auto-apply run #{run.id}: {reason}"[:8000]
         job.awaiting_human_resolution = None
         if prev in PRE_APPLY:

@@ -1146,6 +1146,10 @@ async def _update_job_once(
     if flipped_to_interested:
         from app.skills.queue_worker import enqueue_interested_followups
         await enqueue_interested_followups(db, job)
+        # Workflow: an interested job may need documents, then auto-apply.
+        from app.skills.workflow import kick
+
+        kick(user.id, "tailor", "apply")
 
     # Flipping to `not_interested` drops any still-queued score/prep
     # Companion tasks for this job — no point burning Claude budget
